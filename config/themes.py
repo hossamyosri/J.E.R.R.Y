@@ -59,7 +59,9 @@ class HoloTheme:
 
     # Core style ("particle_sphere", "digital_globe", "neural_burst",
     #              "synaptic_bloom", "orbital_rings", "wireframe_lattice",
-    #              "pulse_grid")
+    #              "pulse_grid", "global_track", "aurora_veil",
+    #              "starfield_vortex", "leaf_bloom", "silk_ribbon",
+    #              "hex_swarm", "waveform_orb")
     core_style: str = "particle_sphere"
 
 
@@ -68,6 +70,7 @@ class HoloTheme:
 THEMES: dict[str, HoloTheme] = {
     "midnight_calm": HoloTheme(
         name="midnight_calm", label="Midnight Calm (Gold)",
+        core_style="aurora_veil",
         primary="#d4af7a", primary_dim="#8a6f4d", primary_ghost="#241f16",
         accent="#e8c88a", accent2="#8ecfc4",
         green="#8ecfc4", green_dim="#5a9d92",
@@ -86,6 +89,7 @@ THEMES: dict[str, HoloTheme] = {
     ),
     "cyber_cyan": HoloTheme(
         name="cyber_cyan", label="Cyber Cyan",
+        core_style="waveform_orb",
         primary="#00d4ff", primary_dim="#007a99", primary_ghost="#003044",
         accent="#ff6b00",
         bg="#00060a", dark="#000d14",
@@ -93,6 +97,7 @@ THEMES: dict[str, HoloTheme] = {
     ),
     "cyber_amber": HoloTheme(
         name="cyber_amber", label="Cyber Amber",
+        core_style="hex_swarm",
         primary="#ff8800", primary_dim="#cc6600", primary_ghost="#331a00",
         accent="#ffcc00",
         bg="#0a0600", dark="#0f0800",
@@ -104,6 +109,7 @@ THEMES: dict[str, HoloTheme] = {
     ),
     "rose_gold": HoloTheme(
         name="rose_gold", label="Rose Gold",
+        core_style="silk_ribbon",
         primary="#ff6b9d", primary_dim="#cc5588", primary_ghost="#331122",
         accent="#ffcc00",
         bg="#0a0004", dark="#100008",
@@ -115,6 +121,7 @@ THEMES: dict[str, HoloTheme] = {
     ),
     "emerald": HoloTheme(
         name="emerald", label="Emerald",
+        core_style="leaf_bloom",
         primary="#00ff88", primary_dim="#00aa55", primary_ghost="#003311",
         accent="#00d4ff",
         bg="#000a04", dark="#000f06",
@@ -126,6 +133,7 @@ THEMES: dict[str, HoloTheme] = {
     ),
     "deep_violet": HoloTheme(
         name="deep_violet", label="Deep Violet",
+        core_style="starfield_vortex",
         primary="#aa66ff", primary_dim="#8844cc", primary_ghost="#221133",
         accent="#ff66cc",
         bg="#04000a", dark="#06000f",
@@ -248,6 +256,25 @@ THEMES: dict[str, HoloTheme] = {
         glass_border="rgba(255,154,90,0.28)",
         glow_intensity=1.15,
         particle_density=0.9,
+    ),
+    "global_track": HoloTheme(
+        name="global_track", label="Global Track",
+        core_style="global_track",
+        primary="#9db4c0", primary_dim="#5d727e", primary_ghost="#0e161c",
+        accent="#35e07a", accent2="#8ff5b8",
+        green="#35e07a", green_dim="#2aa05a",
+        red="#ff6b7a", muted="#6b8898",
+        white="#eaf6ef",
+        bg="#03080a", dark="#041016",
+        panel="#061014", panel2="#08161c",
+        bar_bg="#0d1e24",
+        glass_bg="#040b0e",
+        border="#12303a", border_b="#1f5560", border_a="#1a4150",
+        text="#cfe8dc", text_dim="#3f5f6a", text_med="#74a096",
+        glass_card="rgba(8,20,26,0.75)",
+        glass_border="rgba(53,224,122,0.25)",
+        glow_intensity=1.05,
+        particle_density=0.65,
     ),
 }
 

@@ -32,7 +32,7 @@ from PyQt6.QtCore import (
 from PyQt6.QtGui import (
     QBrush, QColor, QConicalGradient, QDragEnterEvent, QDropEvent, QFont,
     QFontDatabase, QKeySequence, QLinearGradient, QPainter, QPainterPath,
-    QPen, QPixmap, QRadialGradient, QShortcut,
+    QPen, QPixmap, QPolygonF, QRadialGradient, QShortcut,
 )
 from PyQt6.QtWidgets import (
     QApplication, QFileDialog, QFrame, QGraphicsOpacityEffect, QHBoxLayout,
@@ -368,6 +368,16 @@ class HudCanvas(QWidget):
         self._grid_wave_timer = 0.0
         self._grid_prev_speaking = False
 
+        # Global track — dot-matrix world map + simulated flight paths (style:
+        # global_track). Simulated by default; set_live_flight_data() can feed
+        # real positions later (no network calls from here).
+        self._map_points: list[tuple[float, float]] = []
+        self._init_map_points()
+        self._flight_rng = random.Random(11)
+        self._flights: list[dict] = []
+        self._init_flights()
+        self._flight_ping_timer = 0.0
+
         # 7 concentric rings (web-dashboard style)
         self._rings: list[dict] = []
         self._init_rings()
@@ -392,6 +402,30 @@ class HudCanvas(QWidget):
         # Synaptic bloom — dendrite branches with per-branch accent hues (init once)
         self._bloom_branches: list[dict] = []
         self._init_bloom_branches()
+
+        # Aurora veil — three sine-modulated ribbon curtains (style: aurora_veil)
+        self._aurora_phase = 0.0
+
+        # Starfield vortex — 120 spiral-in particles with fading trails (style:
+        # starfield_vortex). Spiral speed scales as the particle nears the core.
+        self._vortex_particles: list[dict] = []
+        self._init_vortex_particles()
+
+        # Leaf bloom — radial petal flower; slow group rotation (style: leaf_bloom)
+        self._bloom_rot = 0.0
+
+        # Silk ribbon — Lissajous figure-eight rolling point buffer (style:
+        # silk_ribbon). The last ~56 points draw the fading ribbon tail.
+        self._silk_t = 0.0
+        self._silk_points: list[tuple[float, float]] = []
+
+        # Hex swarm — per-hex drift / self-rotation / staggered pulse (style:
+        # hex_swarm). Pulse state decays after firing.
+        self._hex_swarm: list[dict] = []
+        self._init_hex_swarm()
+
+        # Waveform orb — travelling-wave latitude rings (style: waveform_orb)
+        self._wave_phase = 0.0
 
         # Multi-pulse system (stacked expanding rings)
         self._pulses: list[dict] = []
@@ -425,6 +459,36 @@ class HudCanvas(QWidget):
         v = random.random()
         return mean + sd * math.sqrt(-2.0 * math.log(u)) * math.cos(2.0 * math.pi * v)
 
+    def _init_vortex_particles(self):
+        """120 spiral-in particles — each drifts toward the core while its
+        angular speed rises (spiral squeeze), then respawns at the rim."""
+        self._vortex_particles = []
+        for _ in range(120):
+            self._vortex_particles.append({
+                "r": random.uniform(0.08, 1.0),
+                "theta": random.uniform(0, 2 * math.pi),
+                "spin": random.uniform(0.6, 1.9),
+                "in_r": random.uniform(0.05, 0.16),
+                "trail": [],
+            })
+
+    def _init_hex_swarm(self):
+        """22 hollow hexagons — each drifts radially in/out, self-rotates, and
+        fires an occasional bright 'pulse' on its own staggered clock."""
+        self._hex_swarm = []
+        for _ in range(22):
+            self._hex_swarm.append({
+                "r": random.uniform(0.15, 0.34),
+                "theta": random.uniform(0, 2 * math.pi),
+                "spin": random.uniform(-0.7, 0.7),
+                "phase": random.uniform(0, 2 * math.pi),
+                "size": random.uniform(0.045, 0.085),
+                "drift": random.uniform(-0.5, 0.5),
+                "dir": 1 if random.random() < 0.5 else -1,
+                "pulse_t": random.uniform(0, 6.0),
+                "pulse": 0.0,
+            })
+
     def _init_sphere_blips(self):
         """14 radial tick blips on the outer framing ring (web-dashboard style)."""
         self._sphere_blips = []
@@ -447,6 +511,135 @@ class HudCanvas(QWidget):
                 y = iy * spacing
                 if x * x + y * y <= 0.32 * 0.32:
                     self._grid_points.append((x, y))
+
+    def _init_map_points(self):
+        """Dot-matrix continents — ~240 pre-defined normalized (x, y) offsets
+        inside the unit circle, cached once (coords are fractions of fw*0.42).
+        Layout is a rough equirectangular earth approximation (y-up = north)."""
+        self._map_points = []
+        rng = random.Random(7)  # deterministic layout
+        continents = [
+            # (cx, cy, rx, ry, n) — rough continental blobs
+            (-0.42, -0.30, 0.16, 0.13, 40),   # North America
+            (-0.30,  0.22, 0.10, 0.16, 34),   # South America
+            ( 0.02, -0.36, 0.12, 0.08, 30),   # Europe
+            ( 0.10,  0.12, 0.13, 0.16, 46),   # Africa
+            ( 0.34, -0.22, 0.20, 0.15, 52),   # Asia
+            ( 0.46,  0.30, 0.11, 0.09, 28),   # Australia
+        ]
+        for ccx, ccy, rrx, rry, n in continents:
+            for _ in range(n):
+                ang = rng.uniform(0, 2 * math.pi)
+                rad = min(1.0, abs(rng.gauss(0.0, 0.45)))
+                x = ccx + math.cos(ang) * rad * rrx
+                y = ccy + math.sin(ang) * rad * rry
+                if x * x + y * y < 0.82 * 0.82:
+                    self._map_points.append((x, y))
+        # scattered island specks
+        for _ in range(14):
+            ang = rng.uniform(0, 2 * math.pi)
+            r = rng.uniform(0.35, 0.78)
+            x, y = math.cos(ang) * r, math.sin(ang) * r
+            if x * x + y * y < 0.82 * 0.82:
+                self._map_points.append((x, y))
+
+    def _init_flights(self):
+        """10–16 simulated flights, each following a curved great-circle-ish
+        path (quadratic bezier with a random perpendicular control point)
+        between two random map points at a varied speed."""
+        for _ in range(self._flight_rng.randint(10, 16)):
+            self._spawn_flight()
+
+    def _spawn_flight(self):
+        """Create one simulated flight and append it to self._flights."""
+        src = self._flight_rng.choice(self._map_points)
+        dst = self._flight_rng.choice(self._map_points)
+        while dst == src:
+            dst = self._flight_rng.choice(self._map_points)
+        mx, my = (src[0] + dst[0]) / 2, (src[1] + dst[1]) / 2
+        dx, dy = dst[0] - src[0], dst[1] - src[1]
+        ln = math.hypot(dx, dy) or 1.0
+        curl = self._flight_rng.uniform(0.06, 0.20) * self._flight_rng.choice((-1, 1))
+        ctrl = (mx - dy / ln * curl, my + dx / ln * curl)
+        self._flights.append({
+            "src": src, "dst": dst, "ctrl": ctrl,
+            "t": self._flight_rng.uniform(0.0, 1.0),
+            "speed": self._flight_rng.uniform(0.02, 0.06),
+            "trail": [], "heading": 0.0,
+            "x": src[0], "y": src[1], "live": False,
+        })
+
+    @staticmethod
+    def _ll_to_xy(lat: float, lon: float) -> tuple[float, float]:
+        """Approximate lat/lon → normalized map offset (equirectangular-ish).
+        Y is flipped so north (positive lat) appears up."""
+        x = (max(-180.0, min(180.0, lon)) / 180.0) * 0.78
+        y = -(max(-90.0, min(90.0, lat)) / 90.0) * 0.78
+        return x, y
+
+    def set_live_flight_data(self, flights: list[dict]):
+        """Optional live-data hook for the global_track style (e.g. an OpenSky
+        REST API feed later). Each item may carry lat/lon (degrees), heading
+        (deg), speed (optional) and callsign. No network calls are made here —
+        the caller feeds the data. Passing an empty list restores simulation."""
+        self._flights = []
+        if flights:
+            for f in flights:
+                x, y = self._ll_to_xy(float(f.get("lat", 0.0)), float(f.get("lon", 0.0)))
+                self._flights.append({
+                    "src": None, "dst": None, "ctrl": None, "t": 1.0,
+                    "speed": float(f.get("speed", 0.05)),
+                    "heading": math.radians(float(f.get("heading", 0.0))),
+                    "trail": [], "x": x, "y": y, "live": True,
+                    "callsign": f.get("callsign", ""),
+                })
+        else:
+            self._init_flights()
+
+    @staticmethod
+    def _flight_pos(fl: dict) -> tuple[float, float]:
+        """Quadratic-bezier position for a simulated flight at progress fl['t']."""
+        s, c, d, t = fl["src"], fl["ctrl"], fl["dst"], fl["t"]
+        u = 1.0 - t
+        return (u * u * s[0] + 2 * u * t * c[0] + t * t * d[0],
+                u * u * s[1] + 2 * u * t * c[1] + t * t * d[1])
+
+    @staticmethod
+    def _flight_heading(fl: dict) -> float:
+        """Bezier-derivative heading angle (radians) for a simulated flight."""
+        s, c, d, t = fl["src"], fl["ctrl"], fl["dst"], fl["t"]
+        u = 1.0 - t
+        vx = 2 * u * (c[0] - s[0]) + 2 * t * (d[0] - c[0])
+        vy = 2 * u * (c[1] - s[1]) + 2 * t * (d[1] - c[1])
+        return math.atan2(vy, vx)
+
+    def _advance_flights(self, dt: float):
+        """Step every flight: simulated ones follow their bezier path and
+        respawn on a new route on arrival; live ones drift by heading/speed."""
+        s_mul = 1.6 if self.speaking else 1.0
+        i = 0
+        while i < len(self._flights):
+            fl = self._flights[i]
+            if fl.get("live"):
+                h = fl["heading"]
+                fl["x"] += math.cos(h) * fl["speed"] * dt * 4.0
+                fl["y"] += math.sin(h) * fl["speed"] * dt * 4.0
+                if fl["x"] ** 2 + fl["y"] ** 2 > 0.75 ** 2:
+                    fl["x"] *= 0.99
+                    fl["y"] *= 0.99
+                i += 1
+                continue
+            fl["t"] += fl["speed"] * s_mul * dt
+            if fl["t"] >= 1.0:
+                self._flights.pop(i)
+                self._spawn_flight()
+                continue
+            fl["x"], fl["y"] = self._flight_pos(fl)
+            fl["heading"] = self._flight_heading(fl)
+            fl["trail"].append((fl["x"], fl["y"]))
+            if len(fl["trail"]) > 8:
+                fl["trail"].pop(0)
+            i += 1
 
     def _init_rings(self):
         """7 concentric rings matching web-dashboard layout."""
@@ -618,6 +811,36 @@ class HudCanvas(QWidget):
         scan_spd = 0.012 if self.speaking else 0.008
         self._scan_angle = (self._scan_angle + dt * scan_spd) % (2 * math.pi)
 
+        # ── Per-style animation state (six newer core styles) ────────────────
+        st = 1.5 if self.speaking else 1.0
+        self._aurora_phase = (self._aurora_phase + dt * (1.05 * st)) % (2 * math.pi)
+        self._bloom_rot = (self._bloom_rot + dt * (7.0 * st)) % 360.0
+        self._wave_phase = (self._wave_phase + dt * (2.4 * st)) % (2 * math.pi)
+
+        # Starfield vortex — spiral inward; angular speed rises near the core
+        for vp in self._vortex_particles:
+            vp["theta"] = (vp["theta"] + dt * vp["spin"] * (1.0 + 1.4 / max(0.08, vp["r"]))) % (2 * math.pi)
+            vp["r"] = max(0.05, vp["r"] - dt * vp["in_r"])
+            vp["trail"].append((vp["r"], vp["theta"]))
+            if len(vp["trail"]) > 6:
+                vp["trail"].pop(0)
+            if vp["r"] <= 0.05:
+                vp["r"] = 1.0
+                vp["theta"] = random.uniform(0, 2 * math.pi)
+                vp["trail"] = []
+
+        # Hex swarm — radial drift, self-rotation, staggered pulses
+        for hx in self._hex_swarm:
+            hx["phase"] = (hx["phase"] + dt * hx["spin"]) % (2 * math.pi)
+            hx["drift"] += dt * hx["dir"] * (0.10 if self.speaking else 0.05)
+            if hx["drift"] > 1.0 or hx["drift"] < -1.0:
+                hx["dir"] *= -1.0
+            hx["pulse_t"] += dt
+            if hx["pulse_t"] >= 5.0 + hx["spin"] * 2.0:
+                hx["pulse_t"] = 0.0
+                hx["pulse"] = 1.0
+            hx["pulse"] = max(0.0, hx["pulse"] - dt * 1.4)
+
         # ── Multi-pulse system ────────────────────────────────────────────────
         fw = min(self.width(), self.height())
         R = fw * 0.35
@@ -655,6 +878,18 @@ class HudCanvas(QWidget):
         for wv in list(self._grid_waves):
             if self._grid_clock - wv["start"] > 1.2:
                 self._grid_waves.remove(wv)
+
+        # ── Global-track flights + staggered ping rings ───────────────────────
+        self._advance_flights(dt)
+        self._flight_ping_timer += dt
+        if self._flights and self._flight_ping_timer >= (1.6 if self.speaking else 3.0):
+            self._flight_ping_timer = 0.0
+            fl = random.choice(self._flights)
+            self._pulses.append({
+                "radius": 0.0, "alpha": 0.5,
+                "px": self.width() / 2 + fl["x"] * fw * 0.42,
+                "py": self.height() / 2 + fl["y"] * fw * 0.42,
+            })
 
         # ── Ambient particles ─────────────────────────────────────────────────
         W, H = self.width(), self.height()
@@ -704,6 +939,20 @@ class HudCanvas(QWidget):
             self._draw_core_wireframe_lattice(p, cx, cy, fw)
         elif style == "pulse_grid":
             self._draw_core_pulse_grid(p, cx, cy, fw)
+        elif style == "global_track":
+            self._draw_core_global_track(p, cx, cy, fw)
+        elif style == "aurora_veil":
+            self._draw_core_aurora_veil(p, cx, cy, fw)
+        elif style == "starfield_vortex":
+            self._draw_core_starfield_vortex(p, cx, cy, fw)
+        elif style == "leaf_bloom":
+            self._draw_core_leaf_bloom(p, cx, cy, fw)
+        elif style == "silk_ribbon":
+            self._draw_core_silk_ribbon(p, cx, cy, fw)
+        elif style == "hex_swarm":
+            self._draw_core_hex_swarm(p, cx, cy, fw)
+        elif style == "waveform_orb":
+            self._draw_core_waveform_orb(p, cx, cy, fw)
         else:
             self._draw_core_particle_sphere(p, cx, cy, fw)
 
@@ -953,12 +1202,14 @@ class HudCanvas(QWidget):
         # ── 6) Expanding Pulse Rings ──────────────────────────────────────────
         for pw in list(self._pulses):
             pr = pw["radius"]
+            ppx = pw.get("px", cx)
+            ppy = pw.get("py", cy)
             pa = max(1, min(255, int(pw["alpha"] * (0.3 + glow * 0.7) * 300)))
             if pa > 3:
                 pcol = qcol(GOLD_PRI, pa) if not is_muted else qcol(MUTE_PRI, pa)
                 p.setPen(QPen(pcol, 1.5))
                 p.setBrush(Qt.BrushStyle.NoBrush)
-                p.drawEllipse(QRectF(cx - pr, cy - pr, pr * 2, pr * 2))
+                p.drawEllipse(QRectF(ppx - pr, ppy - pr, pr * 2, pr * 2))
 
         # ── 7) Center Core (shared breathing heartbeat) ───────────────────────
         self._draw_center_core(p, cx, cy, R * 0.10 * breathe_scale)
@@ -1131,12 +1382,14 @@ class HudCanvas(QWidget):
         # ── 4) Expanding pulse rings (speaking bursts) ────────────────────────
         for pw in list(self._pulses):
             pr = pw["radius"]
+            ppx = pw.get("px", cx)
+            ppy = pw.get("py", cy)
             pa = max(1, min(255, int(pw["alpha"] * (0.3 + glow * 0.7) * 300)))
             if pa > 3:
                 pcol = qcol(C.PRI if not is_muted else "#6688aa", pa)
                 p.setPen(QPen(pcol, 1.5))
                 p.setBrush(Qt.BrushStyle.NoBrush)
-                p.drawEllipse(QRectF(cx - pr, cy - pr, pr * 2, pr * 2))
+                p.drawEllipse(QRectF(ppx - pr, ppy - pr, pr * 2, pr * 2))
 
     # ─────────────────────────────────────────────────────────────────────────
     def _draw_core_synaptic_bloom(self, p: QPainter, cx: float, cy: float, fw: float):
@@ -1202,12 +1455,14 @@ class HudCanvas(QWidget):
         # ── 3) Expanding pulse rings (speaking bursts) ────────────────────────
         for pw in list(self._pulses):
             pr = pw["radius"]
+            ppx = pw.get("px", cx)
+            ppy = pw.get("py", cy)
             pa = max(1, min(255, int(pw["alpha"] * (0.3 + glow * 0.7) * 300)))
             if pa > 3:
                 pcol = qcol(C.PRI if not is_muted else "#6688aa", pa)
                 p.setPen(QPen(pcol, 1.5))
                 p.setBrush(Qt.BrushStyle.NoBrush)
-                p.drawEllipse(QRectF(cx - pr, cy - pr, pr * 2, pr * 2))
+                p.drawEllipse(QRectF(ppx - pr, ppy - pr, pr * 2, pr * 2))
 
     # ─────────────────────────────────────────────────────────────────────────
     def _draw_core_orbital_rings(self, p: QPainter, cx: float, cy: float, fw: float):
@@ -1361,6 +1616,367 @@ class HudCanvas(QWidget):
 
         # Shared breathing heartbeat
         self._draw_center_core(p, cx, cy, fw * 0.09 * (0.88 + breath_val * 0.12))
+
+    # ─────────────────────────────────────────────────────────────────────────
+    def _draw_core_global_track(self, p: QPainter, cx: float, cy: float, fw: float):
+        """World track — dot-matrix continents under a lat/long graticule,
+        curved flight paths drawn as heading-oriented chevrons with fading
+        trails, and staggered ping rings at flight positions. Framing is a
+        map graticule instead of the generic dashed ring so the style reads as
+        a global radar scope. Simulated flights by default; live data can be
+        fed through set_live_flight_data()."""
+        glow = self._core_glow
+        raw = math.sin(self._breath) * 0.5 + 0.5
+        breath_val = smoothstep(raw)
+        is_muted = self.muted
+        warm_mix = breath_val * (0.55 if self.speaking else 0.15)
+        MUTE_PRI, MUTE_ACC = "#6688aa", "#aaccee"
+        R_map = fw * 0.42
+        base = C.PRI if not is_muted else MUTE_PRI
+        acc = C.ACC if not is_muted else MUTE_ACC
+
+        # ── 1) Lat/long graticule (world-map framing) ─────────────────────────
+        grat_a = max(1, min(255, int((0.06 + glow * 0.07) * 255)))
+        gcol = qmix(base, acc, warm_mix, grat_a)
+        p.setPen(QPen(gcol, 1.0))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawEllipse(QRectF(cx - R_map, cy - R_map, R_map * 2, R_map * 2))
+        thin_a = max(1, grat_a // 2)
+        tcol = qmix(base, acc, warm_mix, thin_a)
+        for k in (-0.5, -0.25, 0.25, 0.5):           # latitudes (horizontal)
+            ry = abs(k) * R_map
+            p.setPen(QPen(tcol, 0.8))
+            p.drawEllipse(QRectF(cx - R_map, cy - ry, R_map * 2, ry * 2))
+        for k in (-0.6, -0.3, 0.3, 0.6):             # longitudes (vertical)
+            rx = abs(k) * R_map
+            p.setPen(QPen(tcol, 0.8))
+            p.drawEllipse(QRectF(cx - rx, cy - R_map, rx * 2, R_map * 2))
+
+        # ── 2) Continents — dim dot matrix ────────────────────────────────────
+        c_a = max(4, min(60, int((0.05 + glow * 0.10) * 255)))
+        ccol = qmix(base, acc, 0.0, c_a)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(ccol))
+        for nx, ny in self._map_points:
+            p.drawEllipse(QPointF(cx + nx * R_map, cy + ny * R_map), 0.9, 0.9)
+
+        # ── 3) Flight trails + heading chevrons ───────────────────────────────
+        chev = 2.6 * (1.3 if self.speaking else 1.0)
+        for fl in self._flights:
+            trail = fl["trail"]
+            n_tr = max(1, len(trail))
+            for i, (tx, ty) in enumerate(trail):
+                ta = max(0, min(255, int((i + 1) / n_tr * 150)))
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QBrush(qmix(base, acc, warm_mix, ta)))
+                p.drawEllipse(QPointF(cx + tx * R_map, cy + ty * R_map), 0.8, 0.8)
+            fx = cx + fl["x"] * R_map
+            fy = cy + fl["y"] * R_map
+            h = fl["heading"]
+            dx, dy = math.cos(h), math.sin(h)
+            pxv, pyv = -dy, dx
+            a = max(1, min(255, int((0.55 + glow * 0.45) * 255)))
+            scol = qmix(base, acc, warm_mix, a)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(scol))
+            p.drawPolygon(QPolygonF([
+                QPointF(fx + dx * chev, fy + dy * chev),
+                QPointF(fx - dx * chev * 0.6 + pxv * chev * 0.8,
+                        fy - dy * chev * 0.6 + pyv * chev * 0.8),
+                QPointF(fx - dx * chev * 0.6 - pxv * chev * 0.8,
+                        fy - dy * chev * 0.6 - pyv * chev * 0.8),
+            ]))
+
+        # ── 4) Staggered ping rings at flight positions (reuses pulse easing) ─
+        for pw in list(self._pulses):
+            pr = pw["radius"]
+            ppx = pw.get("px", cx)
+            ppy = pw.get("py", cy)
+            pa = max(1, min(255, int(pw["alpha"] * (0.3 + glow * 0.7) * 300)))
+            if pa > 3:
+                p.setPen(QPen(qcol(base, pa), 1.2))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawEllipse(QRectF(ppx - pr, ppy - pr, pr * 2, pr * 2))
+
+        # ── 5) Shared breathing heartbeat (home base) ─────────────────────────
+        self._draw_center_core(p, cx, cy, fw * 0.08 * (0.88 + breath_val * 0.12))
+
+    # ─────────────────────────────────────────────────────────────────────────
+    def _draw_core_aurora_veil(self, p: QPainter, cx: float, cy: float, fw: float):
+        """Aurora veil — three translucent ribbon curtains made of sine-modulated
+        quadratic bezier segments. Each ribbon drifts on its own phase/frequency
+        (advance in _step); the leading edge gets a brighter, thicker stroke.
+        Framing is kept; the shared heartbeat sits at the centre."""
+        glow = self._core_glow
+        raw = math.sin(self._breath) * 0.5 + 0.5
+        breath_val = smoothstep(raw)
+        is_muted = self.muted
+        warm_mix = breath_val * (0.55 if self.speaking else 0.15)
+        MUTE_PRI, MUTE_ACC = "#6688aa", "#aaccee"
+        base = C.PRI if not is_muted else MUTE_PRI
+        acc = C.ACC if not is_muted else MUTE_ACC
+        R = fw * 0.42
+        ribbons = ((0.0, 0.9, 0.42), (2.1, 1.3, 0.36), (4.3, 0.7, 0.30))
+
+        for i, (ph, freq, amp) in enumerate(ribbons):
+            # Curtain body: top edge down to bottom edge via quadratic bounces
+            path = QPainterPath()
+            top, bot = [], []
+            n_seg = 12
+            for s in range(n_seg + 1):
+                fx = s / n_seg
+                x = cx - R + fx * R * 2.0
+                wav = math.sin(fx * math.pi * freq + self._aurora_phase * 0.8 + ph)
+                y_mid = cy + wav * R * amp * 0.35
+                top.append((x, y_mid - R * (0.16 + 0.03 * math.sin(self._aurora_phase + i + fx * 3.0))))
+                bot.append((x, y_mid + R * (0.05 + 0.02 * math.sin(self._aurora_phase * 0.7 + i + fx * 2.0))))
+            path.moveTo(top[0][0], top[0][1])
+            for k in range(1, len(top)):
+                mx = (top[k - 1][0] + top[k][0]) / 2
+                path.quadTo(mx, (top[k - 1][1] + top[k][1]) / 2, top[k][0], top[k][1])
+            for k in range(len(bot) - 1, -1, -1):
+                path.lineTo(bot[k][0], bot[k][1])
+            path.closeSubpath()
+
+            ribbon_a = max(8, min(45, int((16 + glow * 24) * (1.0 - i * 0.22))))
+            fill = qmix(base, acc, warm_mix, ribbon_a)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(fill))
+            p.drawPath(path)
+
+            # Leading-edge stroke — thicker and hotter than the fill
+            edge_a = max(20, min(140, int((40 + glow * 70) * (1.0 - i * 0.2))))
+            edge = qmix(base, C.WHITE, warm_mix, edge_a)
+            p.setPen(QPen(edge, 2.2 if self.speaking else 1.4))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawPolyline(QPolygonF([QPointF(x, y) for x, y in top]))
+
+        # ── Framing + shared heartbeat ────────────────────────────────────────
+        self._draw_core_framing(p, cx, cy, fw, warm_mix, is_muted)
+        self._draw_center_core(p, cx, cy, fw * 0.10 * (0.88 + breath_val * 0.12))
+
+    # ─────────────────────────────────────────────────────────────────────────
+    def _draw_core_starfield_vortex(self, p: QPainter, cx: float, cy: float, fw: float):
+        """Starfield vortex — particles spiral inward (angular speed grows near
+        the core) then respawn at the rim. Each particle keeps a 6-position
+        fading trail; colour brightens toward the hot centre. Framing kept."""
+        glow = self._core_glow
+        raw = math.sin(self._breath) * 0.5 + 0.5
+        breath_val = smoothstep(raw)
+        is_muted = self.muted
+        warm_mix = breath_val * (0.55 if self.speaking else 0.15)
+        MUTE_PRI, MUTE_ACC = "#6688aa", "#aaccee"
+        base = C.PRI if not is_muted else MUTE_PRI
+        acc = C.ACC if not is_muted else MUTE_ACC
+        R = fw * 0.36
+
+        p.setPen(Qt.PenStyle.NoPen)
+        for vp in self._vortex_particles:
+            # Fading trail — oldest first, newest brightest
+            trail = vp["trail"]
+            for ti, (tr, tt) in enumerate(trail):
+                f = (ti + 1) / max(1, len(trail))
+                tx = cx + tr * R * math.cos(tt)
+                ty = cy + tr * R * math.sin(tt)
+                ta = max(1, min(255, int(f * (0.25 + glow * 0.45) * 255)))
+                p.setBrush(QBrush(qmix(base, acc, warm_mix, ta)))
+                p.drawEllipse(QPointF(tx, ty), 0.8, 0.8)
+            # Head — hotter toward centre
+            x = cx + vp["r"] * R * math.cos(vp["theta"])
+            y = cy + vp["r"] * R * math.sin(vp["theta"])
+            near = 1.0 - vp["r"]
+            ha = max(1, min(255, int((0.35 + glow * 0.6) * 255)))
+            p.setBrush(QBrush(qmix(base, C.WHITE, min(1.0, near * 1.2), ha)))
+            sz = 1.2 + near * 1.3
+            p.drawEllipse(QPointF(x, y), sz, sz)
+
+        # ── Framing + shared heartbeat ────────────────────────────────────────
+        self._draw_core_framing(p, cx, cy, fw, warm_mix, is_muted)
+        self._draw_center_core(p, cx, cy, fw * 0.10 * (0.88 + breath_val * 0.12))
+
+    # ─────────────────────────────────────────────────────────────────────────
+    def _draw_core_leaf_bloom(self, p: QPainter, cx: float, cy: float, fw: float):
+        """Leaf bloom — radial flower of tear-drop petals drawn as quadratic
+        bezier paths. Petal LENGTH breathes with the shared breath_val (not just
+        alpha); a slow group rotation spins the whole bloom. Framing kept."""
+        glow = self._core_glow
+        raw = math.sin(self._breath) * 0.5 + 0.5
+        breath_val = smoothstep(raw)
+        is_muted = self.muted
+        warm_mix = breath_val * (0.55 if self.speaking else 0.15)
+        MUTE_PRI, MUTE_ACC = "#6688aa", "#aaccee"
+        base = C.PRI if not is_muted else MUTE_PRI
+        acc = C.ACC if not is_muted else MUTE_ACC
+        R = fw * 0.34
+        rot = math.radians(self._bloom_rot)
+
+        n_petals = 8
+        petal_len = R * (0.55 + breath_val * 0.35)
+        petal_wid = petal_len * 0.34
+        for i in range(n_petals):
+            a = rot + i * 2.0 * math.pi / n_petals
+            dx, dy = math.cos(a), math.sin(a)
+            px, py = -dy, dx          # perpendicular
+            # Tear-drop: base near centre → bulge out → tip
+            path = QPainterPath()
+            bx, by = cx + dx * petal_len * 0.18, cy + dy * petal_len * 0.18
+            c1x, c1y = cx + dx * petal_len * 0.55 + px * petal_wid, cy + dy * petal_len * 0.55 + py * petal_wid
+            c2x, c2y = cx + dx * petal_len * 0.85 - px * petal_wid * 0.4, cy + dy * petal_len * 0.85 - py * petal_wid * 0.4
+            tx, ty = cx + dx * petal_len, cy + dy * petal_len
+            path.moveTo(bx, by)
+            path.quadTo(c1x, c1y, tx, ty)
+            path.quadTo(c2x, c2y, bx, by)
+            path.closeSubpath()
+
+            fill_a = max(6, min(38, int((12 + glow * 20) * (0.6 + breath_val * 0.5))))
+            fill = qmix(base, acc, warm_mix, fill_a)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(fill))
+            p.drawPath(path)
+
+            edge_a = max(20, min(130, int((36 + glow * 66))))
+            edge = qmix(base, acc, warm_mix, edge_a)
+            p.setPen(QPen(edge, 1.4 if self.speaking else 1.0))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawPath(path)
+
+        # ── Framing + shared heartbeat ────────────────────────────────────────
+        self._draw_core_framing(p, cx, cy, fw, warm_mix, is_muted)
+        self._draw_center_core(p, cx, cy, fw * 0.10 * (0.88 + breath_val * 0.12))
+
+    # ─────────────────────────────────────────────────────────────────────────
+    def _draw_core_silk_ribbon(self, p: QPainter, cx: float, cy: float, fw: float):
+        """Silk ribbon — a single Lissajous figure-eight path (a=1, b=2). The
+        phase advances in _step (faster while speaking); the newest points are
+        buffered and drawn as a fading polyline so the ribbon has a rolling
+        tail. Framing kept."""
+        glow = self._core_glow
+        raw = math.sin(self._breath) * 0.5 + 0.5
+        breath_val = smoothstep(raw)
+        is_muted = self.muted
+        warm_mix = breath_val * (0.55 if self.speaking else 0.15)
+        MUTE_PRI, MUTE_ACC = "#6688aa", "#aaccee"
+        base = C.PRI if not is_muted else MUTE_PRI
+        acc = C.ACC if not is_muted else MUTE_ACC
+        R = fw * 0.32
+
+        # Advance the Lissajous phase + append fresh points each frame
+        self._silk_t += 0.055 if self.speaking else 0.028
+        for _ in range(2):
+            self._silk_t += 0.028
+            x = cx + R * 1.0 * math.sin(1.0 * self._silk_t)
+            y = cy + R * 1.0 * math.sin(2.0 * self._silk_t + 0.6)
+            self._silk_points.append((x, y))
+        if len(self._silk_points) > 56:
+            del self._silk_points[: len(self._silk_points) - 56]
+
+        # Fading ribbon tail — oldest faint, newest hot
+        n = len(self._silk_points)
+        for i in range(1, n):
+            f = i / max(1, n - 1)
+            ta = max(2, min(255, int((0.08 + glow * 0.30) * f * 255)))
+            col = qmix(base, C.WHITE, min(1.0, f), ta)
+            p.setPen(QPen(col, 1.6 if self.speaking else 1.2))
+            x0, y0 = self._silk_points[i - 1]
+            x1, y1 = self._silk_points[i]
+            p.drawLine(QPointF(x0, y0), QPointF(x1, y1))
+
+        # ── Framing + shared heartbeat ────────────────────────────────────────
+        self._draw_core_framing(p, cx, cy, fw, warm_mix, is_muted)
+        self._draw_center_core(p, cx, cy, fw * 0.10 * (0.88 + breath_val * 0.12))
+
+    # ─────────────────────────────────────────────────────────────────────────
+    def _draw_core_hex_swarm(self, p: QPainter, cx: float, cy: float, fw: float):
+        """Hex swarm — hollow hexagons drifting radially in/out with per-hex
+        self-rotation. Every hex fires an occasional staggered 'pulse' (larger,
+        brighter, faintly filled) then settles. Framing kept."""
+        glow = self._core_glow
+        raw = math.sin(self._breath) * 0.5 + 0.5
+        breath_val = smoothstep(raw)
+        is_muted = self.muted
+        warm_mix = breath_val * (0.55 if self.speaking else 0.15)
+        MUTE_PRI, MUTE_ACC = "#6688aa", "#aaccee"
+        base = C.PRI if not is_muted else MUTE_PRI
+        acc = C.ACC if not is_muted else MUTE_ACC
+        R = fw * 0.34
+
+        for hx in self._hex_swarm:
+            rad = (hx["r"] + hx["drift"] * 0.10) * R
+            x = cx + rad * math.cos(hx["theta"])
+            y = cy + rad * math.sin(hx["theta"])
+            sz = hx["size"] * R
+            pulse = hx["pulse"]
+            if pulse > 0.0:
+                sz *= 1.0 + pulse * 0.8
+            pts = []
+            for k in range(6):
+                a = hx["phase"] + k * math.pi / 3.0
+                pts.append(QPointF(x + sz * math.cos(a), y + sz * math.sin(a)))
+            hex_path = QPainterPath()
+            hex_path.addPolygon(QPolygonF(pts))
+            hex_path.closeSubpath()
+
+            ha = max(12, min(140, int((24 + glow * 56) * (0.6 + pulse * 0.9))))
+            col = qmix(base, acc, warm_mix, ha)
+            if pulse > 0.12:
+                fill_a = max(8, min(70, int((10 + glow * 30) * pulse)))
+                p.setPen(QPen(col, 1.6 if self.speaking else 1.2))
+                p.setBrush(QBrush(qmix(base, acc, warm_mix, fill_a)))
+            else:
+                p.setPen(QPen(col, 1.1))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawPath(hex_path)
+
+        # ── Framing + shared heartbeat ────────────────────────────────────────
+        self._draw_core_framing(p, cx, cy, fw, warm_mix, is_muted)
+        self._draw_center_core(p, cx, cy, fw * 0.10 * (0.88 + breath_val * 0.12))
+
+    # ─────────────────────────────────────────────────────────────────────────
+    def _draw_core_waveform_orb(self, p: QPainter, cx: float, cy: float, fw: float):
+        """Waveform orb — concentric latitude rings whose radius is modulated by
+        a travelling sine wave r(a) = base + amp·sin(k·a + phase·t). This is the
+        most voice-reactive style: amplitude AND speed jump while speaking, and
+        the strokes get brighter and thicker. Framing kept."""
+        glow = self._core_glow
+        raw = math.sin(self._breath) * 0.5 + 0.5
+        breath_val = smoothstep(raw)
+        is_muted = self.muted
+        warm_mix = breath_val * (0.55 if self.speaking else 0.15)
+        MUTE_PRI, MUTE_ACC = "#6688aa", "#aaccee"
+        base = C.PRI if not is_muted else MUTE_PRI
+        acc = C.ACC if not is_muted else MUTE_ACC
+        R = fw * 0.33
+        spd = self._wave_phase
+
+        n_rings = 6
+        for i in range(n_rings):
+            base_r = R * (0.20 + i * (0.62 / n_rings))
+            amp = R * (0.035 + 0.018 * i) * (1.7 if self.speaking else 1.0)
+            k = 3.0
+            ring_a = max(10, min(150, int((22 + glow * 55) * (1.0 - i * 0.09))))
+            col = qmix(base, acc, warm_mix, ring_a)
+            pen_w = max(0.8, (1.0 if self.speaking else 0.8) * (1.0 + i * 0.12))
+            p.setPen(QPen(col, pen_w))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            path = QPainterPath()
+            steps = 48
+            first = True
+            for s in range(steps + 1):
+                a = s / steps * 2.0 * math.pi
+                rr = base_r + amp * math.sin(k * a + spd + i * 0.55)
+                px = cx + rr * math.cos(a)
+                py = cy + rr * math.sin(a)
+                if first:
+                    path.moveTo(px, py)
+                    first = False
+                else:
+                    path.lineTo(px, py)
+            path.closeSubpath()
+            p.drawPath(path)
+
+        # ── Framing + shared heartbeat ────────────────────────────────────────
+        self._draw_core_framing(p, cx, cy, fw, warm_mix, is_muted)
+        self._draw_center_core(p, cx, cy, fw * 0.10 * (0.88 + breath_val * 0.12))
 
     # ─────────────────────────────────────────────────────────────────────────
     def paintEvent(self, _):
@@ -2175,6 +2791,82 @@ class _ThemeDot(QPushButton):
             p.setBrush(QBrush(ic))
             for r in (1.3, 2.6, 4.3):
                 p.drawEllipse(QPointF(cx, cy), r, r)
+        elif style == "global_track":
+            # dotted globe outline + 3 asymmetric flight dots (no face symmetry)
+            dp = QPen(ic, 1.2)
+            dp.setDashPattern([1, 3])
+            p.setPen(dp)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(QRectF(8.0, 8.0, 12.0, 12.0))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(ic))
+            for dx, dy, r in ((-2.5, -1.2, 1.1), (2.8, 1.6, 1.4), (0.2, 2.4, 0.8)):
+                p.drawEllipse(QPointF(cx + dx, cy + dy), r, r)
+        elif style == "aurora_veil":
+            # three horizontal sine ribbons
+            p.setPen(QPen(ic, 1.0))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            for row, ph in enumerate((-1.2, 0.0, 1.4)):
+                path = QPainterPath()
+                for s in range(7):
+                    x = 7.0 + s * 14.0 / 6.0
+                    y = 14.0 + row * 1.4 + 2.0 * math.sin(s * 1.1 + ph)
+                    if s == 0:
+                        path.moveTo(x, y)
+                    else:
+                        path.lineTo(x, y)
+                p.drawPath(path)
+        elif style == "starfield_vortex":
+            # small spiral of dots, denser toward centre
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(ic))
+            for i in range(7):
+                a = i * 2.4
+                r = 0.8 + i * 1.05
+                rr = max(0.6, 1.4 - i * 0.15)
+                p.drawEllipse(QPointF(cx + r * math.cos(a), cy + r * math.sin(a)), rr, rr)
+        elif style == "leaf_bloom":
+            # 4-petal flower outline
+            p.setPen(QPen(ic, 1.0))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            for i in range(4):
+                a = math.pi * i / 2.0 + math.pi / 4.0
+                p.drawEllipse(QPointF(cx + 4.6 * math.cos(a), cy + 4.6 * math.sin(a)), 2.3, 1.3)
+            p.setPen(QPen(ic, 1.0))
+            p.drawEllipse(QPointF(cx, cy), 0.9, 0.9)
+        elif style == "silk_ribbon":
+            # infinity / figure-eight
+            p.setPen(QPen(ic, 1.0))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(QPointF(cx - 2.9, cy), 3.2, 1.9)
+            p.drawEllipse(QPointF(cx + 2.9, cy), 3.2, 1.9)
+        elif style == "hex_swarm":
+            # three hollow hexagons clustered off-centre
+            p.setPen(QPen(ic, 1.0))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            for ox, oy, s in ((10.5, 9.5, 3.0), (16.5, 14.5, 4.2), (10.0, 18.0, 2.4)):
+                pts = []
+                for k in range(6):
+                    a = k * math.pi / 3.0 + 0.3
+                    pts.append(QPointF(ox + s * math.cos(a), oy + s * math.sin(a)))
+                p.drawPolygon(QPolygonF(pts))
+        elif style == "waveform_orb":
+            # two concentric wavy rings
+            p.setPen(QPen(ic, 1.0))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            for rr, ph in ((5.6, 0.0), (3.3, 2.2)):
+                path = QPainterPath()
+                for s in range(13):
+                    a = s * math.pi / 6.0
+                    r = rr + 1.0 * math.sin(3.0 * a + ph)
+                    x = cx + r * math.cos(a)
+                    y = cy + r * math.sin(a)
+                    if s == 0:
+                        path.moveTo(x, y)
+                    else:
+                        path.lineTo(x, y)
+                path.closeSubpath()
+                p.drawPath(path)
         else:
             # synaptic_bloom: branching lines
             p.setPen(QPen(ic, 1.3))
