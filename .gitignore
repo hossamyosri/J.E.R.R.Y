@@ -1,0 +1,19 @@
+# ── Secrets / config — never commit API keys ──────────────────────────────
+config/api_keys.json
+config/api_keys.json.backup
+config/providers.json
+config/provider_status.json
+
+# ── Python ────────────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+*.log
+
+# ── Build / runtime ───────────────────────────────────────────────────────
+logs/
+build/
+dist/
+*.spec
+.env

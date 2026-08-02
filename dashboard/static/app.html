@@ -1,0 +1,796 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>J.A.R.V.I.S — Command Deck</title>
+<meta name="viewport" content="width=device-width,initial-scale=1.0">
+<script src="/static/crypto.js"></script>
+<style>
+/* ── Reset & Base ───────────────────────────────────────────── */
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+html,body{width:100%;height:100%;overflow:hidden;background:#020617;font-family:'Segoe UI',system-ui,-apple-system,sans-serif;color:#c8d8e8}
+body{background-image:linear-gradient(rgba(0,191,255,0.03) 1px,transparent 1px),linear-gradient(90deg,rgba(0,191,255,0.03) 1px,transparent 1px);background-size:40px 40px;position:relative}
+body::before{content:'';position:fixed;inset:0;background:radial-gradient(ellipse at 50% 45%,rgba(0,191,255,0.06) 0%,transparent 55%);pointer-events:none;z-index:0}
+::selection{background:rgba(0,191,255,0.3);color:#fff}
+::-webkit-scrollbar{width:4px;height:4px}
+::-webkit-scrollbar-thumb{background:rgba(0,191,255,0.25);border-radius:2px}
+::-webkit-scrollbar-thumb:hover{background:rgba(0,191,255,0.4)}
+canvas#reactor{position:fixed;top:0;left:0;width:100%;height:100%;z-index:1;pointer-events:none}
+
+/* ── Glass Panel Mixin ──────────────────────────────────────── */
+.glass{background:rgba(2,6,23,0.65);border:1px solid rgba(0,191,255,0.12);border-radius:10px;backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);box-shadow:0 4px 32px rgba(0,0,0,0.4),inset 0 1px 0 rgba(0,191,255,0.06)}
+
+/* ── Top Bar ─────────────────────────────────────────────────── */
+.topbar{position:fixed;top:0;left:0;right:0;height:52px;z-index:20;display:flex;align-items:center;justify-content:space-between;padding:0 22px;background:rgba(2,6,23,0.55);border-bottom:1px solid rgba(0,191,255,0.08);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);font-family:'Courier New',monospace}
+.topbar .brand{font-size:13px;letter-spacing:0.35em;color:#00bfff;text-shadow:0 0 12px rgba(0,191,255,0.4);font-weight:700}
+.topbar .brand span{color:rgba(0,191,255,0.4);font-weight:400}
+.topbar .badges{display:flex;gap:6px;margin-left:18px}
+.badge{font-size:9px;letter-spacing:0.12em;padding:3px 10px;border-radius:999px;background:rgba(0,191,255,0.06);border:1px solid rgba(0,191,255,0.12);color:rgba(0,191,255,0.6);text-transform:uppercase;animation:badgePulse 3s ease-in-out infinite}
+.badge.on{color:#00ffc8;border-color:rgba(0,255,200,0.2);background:rgba(0,255,200,0.06)}
+.badge.sec{color:#66ff99;border-color:rgba(102,255,153,0.15)}
+@keyframes badgePulse{0%,100%{opacity:0.7}50%{opacity:1}}
+.topbar .right-stats{display:flex;align-items:center;gap:16px;font-size:10px;color:rgba(200,216,232,0.5);letter-spacing:0.08em}
+.topbar .right-stats .clock{font-size:16px;font-weight:700;color:rgba(200,216,232,0.8);letter-spacing:0.06em;text-shadow:0 0 8px rgba(0,191,255,0.15)}
+.topbar .right-stats .date{color:rgba(200,216,232,0.35)}
+.topbar .right-stats .coord{color:rgba(0,191,255,0.3);font-size:9px}
+.topbar .right-stats .divider{width:1px;height:18px;background:rgba(0,191,255,0.1)}
+
+/* ── Centerpiece container (canvas overlay) ──────────────────── */
+.centerpiece{position:fixed;top:0;left:0;width:100%;height:100%;z-index:1;pointer-events:none;display:flex;align-items:center;justify-content:center}
+.centerpiece .ring-container{position:relative;width:520px;height:520px}
+.centerpiece canvas{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%)}
+
+/* ── Left Panel ──────────────────────────────────────────────── */
+.left-panel{position:fixed;top:68px;left:18px;width:200px;z-index:10;padding:16px 14px;pointer-events:auto}
+.left-panel .section-title{font-family:'Courier New',monospace;font-size:8px;letter-spacing:0.2em;color:rgba(0,191,255,0.4);text-transform:uppercase;margin-bottom:10px}
+.metric-row{display:flex;justify-content:space-between;align-items:center;padding:5px 0;border-bottom:1px solid rgba(0,191,255,0.04)}
+.metric-row:last-child{border-bottom:none}
+.metric-row .label{font-size:9px;color:rgba(200,216,232,0.4);letter-spacing:0.08em;text-transform:uppercase}
+.metric-row .value{font-family:'Courier New',monospace;font-size:11px;font-weight:700;color:rgba(200,216,232,0.7);min-width:40px;text-align:right}
+.metric-row .bar-wrap{flex:1;height:3px;background:rgba(0,191,255,0.06);border-radius:2px;margin:0 8px;overflow:hidden}
+.metric-row .bar-fill{height:100%;width:0%;border-radius:2px;background:linear-gradient(90deg,#00bfff,rgba(0,255,255,0.6));transition:width 0.6s ease}
+.metric-row .bar-fill.warn{background:linear-gradient(90deg,#ffaa00,#ffcc44)}
+.metric-row .bar-fill.crit{background:linear-gradient(90deg,#ff3355,#ff6688)}
+
+/* ── Right Panel ─────────────────────────────────────────────── */
+.right-panel{position:fixed;top:68px;right:18px;width:220px;z-index:10;padding:16px 14px;pointer-events:auto}
+.right-panel .section-title{font-family:'Courier New',monospace;font-size:8px;letter-spacing:0.2em;color:rgba(0,191,255,0.4);text-transform:uppercase;margin-bottom:8px}
+.log-container{height:140px;overflow-y:auto;font-family:'Courier New',monospace;font-size:9px;line-height:1.7;color:rgba(200,216,232,0.35)}
+.log-container .line{opacity:0;animation:fadeIn 0.3s ease forwards}
+.log-container .line:nth-child(1){animation-delay:0s}
+@keyframes fadeIn{to{opacity:1}}
+.log-container .line .ts{color:rgba(0,191,255,0.2);margin-right:6px}
+.log-container .line .tag{color:rgba(0,191,255,0.5)}
+.log-container .line .tag.err{color:#ff3355}
+.log-container .line .tag.ok{color:#00ff88}
+.waveform-box{height:40px;margin-top:8px;position:relative;overflow:hidden;border-radius:4px;background:rgba(0,191,255,0.02);border:1px solid rgba(0,191,255,0.06)}
+.waveform-box canvas{width:100%;height:100%}
+
+/* ── Bottom Mission Panel ────────────────────────────────────── */
+.bottom-panel{position:fixed;bottom:22px;left:50%;transform:translateX(-50%);z-index:10;padding:14px 24px;display:flex;align-items:center;gap:28px;pointer-events:auto;min-width:480px;justify-content:space-between}
+.bottom-panel .item{display:flex;flex-direction:column;gap:2px}
+.bottom-panel .item .lbl{font-family:'Courier New',monospace;font-size:7px;letter-spacing:0.18em;color:rgba(0,191,255,0.3);text-transform:uppercase}
+.bottom-panel .item .val{font-family:'Courier New',monospace;font-size:11px;font-weight:600;color:rgba(200,216,232,0.7)}
+.bottom-panel .item .val.highlight{color:#00bfff;text-shadow:0 0 8px rgba(0,191,255,0.2)}
+.bottom-progress{position:absolute;bottom:0;left:0;height:2px;background:linear-gradient(90deg,#00bfff,rgba(0,255,255,0.6));border-radius:0 0 10px 10px;transition:width 0.8s ease;width:0%}
+
+/* ── Command Input (overlay) ─────────────────────────────────── */
+.cmd-overlay{position:fixed;bottom:80px;left:50%;transform:translateX(-50%);z-index:15;opacity:0;pointer-events:none;transition:opacity 0.25s ease;width:420px}
+.cmd-overlay.show{opacity:1;pointer-events:auto}
+.cmd-overlay input{width:100%;background:rgba(2,6,23,0.8);border:1px solid rgba(0,191,255,0.15);border-radius:8px;padding:10px 14px;font-family:'Courier New',monospace;font-size:12px;color:#c8d8e8;outline:none;backdrop-filter:blur(12px)}
+.cmd-overlay input:focus{border-color:rgba(0,191,255,0.35);box-shadow:0 0 20px rgba(0,191,255,0.06)}
+.cmd-overlay input::placeholder{color:rgba(200,216,232,0.15)}
+
+/* ── Toast ───────────────────────────────────────────────────── */
+.toast{position:fixed;bottom:60px;left:50%;transform:translateX(-50%) translateY(16px);z-index:30;padding:8px 16px;border-radius:6px;font-family:'Courier New',monospace;font-size:10px;color:rgba(200,216,232,0.5);background:rgba(2,6,23,0.7);border:1px solid rgba(0,191,255,0.08);opacity:0;transition:opacity 0.3s,transform 0.3s;pointer-events:none;white-space:nowrap}
+.toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+
+/* ── Responsive tweaks ───────────────────────────────────────── */
+@media(max-width:900px){
+  .left-panel{width:150px;left:10px;padding:12px 10px}
+  .right-panel{width:160px;right:10px;padding:12px 10px}
+  .bottom-panel{min-width:auto;width:90%;padding:12px 16px;gap:14px}
+  .topbar .badges{display:none}
+  .centerpiece .ring-container{width:360px;height:360px}
+}
+</style>
+</head>
+<body>
+
+<!-- ── Reactor Canvas ─────────────────────────────────────── -->
+<canvas id="reactor"></canvas>
+
+<!-- ── Top Bar ─────────────────────────────────────────────── -->
+<header class="topbar">
+  <div style="display:flex;align-items:center;gap:0">
+    <div class="brand">J.A.R.V.I.S <span>v3.0</span></div>
+    <div class="badges">
+      <span class="badge on">● online</span>
+      <span class="badge sec">secure</span>
+      <span class="badge">encrypted</span>
+      <span class="badge" id="status-badge" style="border-color:rgba(0,255,200,0.15);color:rgba(0,255,200,0.5)">ai active</span>
+    </div>
+  </div>
+  <div class="right-stats">
+    <span class="coord" id="session-id">SID: —</span>
+    <span class="divider"></span>
+    <span class="date" id="date-display">—</span>
+    <span class="clock" id="clock-display">--:--</span>
+  </div>
+</header>
+
+<!-- ── Left Panel ──────────────────────────────────────────── -->
+<div class="left-panel glass" id="leftMetrics">
+  <div class="section-title">◈ system</div>
+  <div id="metricsList"></div>
+</div>
+
+<!-- ── Right Panel ─────────────────────────────────────────── -->
+<div class="right-panel glass">
+  <div class="section-title">◈ diagnostics</div>
+  <div class="log-container" id="logContainer">
+    <div class="line"><span class="ts">[00:00:00]</span><span class="tag ok">♦</span> system initialized</div>
+  </div>
+  <div class="section-title" style="margin-top:10px">◈ audio</div>
+  <div class="waveform-box"><canvas id="waveform"></canvas></div>
+</div>
+
+<!-- ── Bottom Mission Panel ────────────────────────────────── -->
+<div class="bottom-panel glass">
+  <div class="item"><span class="lbl">mission</span><span class="val" id="missionVal">ASSISTANCE</span></div>
+  <div class="item"><span class="lbl">target</span><span class="val" id="targetVal">—</span></div>
+  <div class="item"><span class="lbl">uptime</span><span class="val highlight" id="uptimeVal">00:00:00</span></div>
+  <div class="item"><span class="lbl">progress</span><span class="val" id="progressVal">—</span></div>
+  <div class="bottom-progress" id="bottomProgress"></div>
+</div>
+
+<!-- ── Command Input ───────────────────────────────────────── -->
+<div class="cmd-overlay" id="cmdOverlay">
+  <input type="text" id="cmdInput" placeholder="type a command...  ⏎" spellcheck="false">
+</div>
+
+<!-- ── Toast ───────────────────────────────────────────────── -->
+<div class="toast" id="toast"></div>
+
+<script>
+// ════════════════════════════════════════════════════════════════
+// 1. REACTOR — Full Canvas Engine
+// ════════════════════════════════════════════════════════════════
+const canvas = document.getElementById('reactor');
+const ctx = canvas.getContext('2d');
+let W, H, cx, cy, R;
+
+function resize() {
+  W = canvas.width = window.innerWidth;
+  H = canvas.height = window.innerHeight;
+  cx = W / 2; cy = H / 2;
+  R = Math.min(W, H) * 0.28;
+  if (R > 250) R = 250;
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ── Particle Sphere ─────────────────────────────────────────
+const PARTICLE_COUNT = 1200;
+const particles = [];
+const ringData = [];
+
+function initParticles() {
+  particles.length = 0;
+  for (let i = 0; i < PARTICLE_COUNT; i++) {
+    const theta = Math.random() * Math.PI * 2;
+    const phi = Math.acos(2 * Math.random() - 1);
+    const radius = 0.3 + Math.random() * 0.7; // normalized 0.3-1.0
+    const baseR = radius;
+    const speed = 0.0003 + Math.random() * 0.0004;
+    const phase = Math.random() * Math.PI * 2;
+    const size = 0.6 + Math.random() * 1.8;
+    const axisAngle = Math.random() * Math.PI * 2;
+    const axisTilt = Math.random() * 0.5 + 0.25; // tilt from vertical
+    const dir = Math.random() > 0.5 ? 1 : -1;
+    particles.push({ theta, phi, baseR, speed, phase, size, axisAngle, axisTilt, dir });
+  }
+}
+initParticles();
+
+// ── Rings ───────────────────────────────────────────────────
+function initRings() {
+  ringData.length = 0;
+  const configs = [
+    { r: 0.45, w: 1.0, dash: [], speed: -0.002, alpha: 0.25, label: 'ring1' },
+    { r: 0.55, w: 0.6, dash: [3,8], speed: 0.003, alpha: 0.18, label: 'ring2' },
+    { r: 0.63, w: 0.6, dash: [1,5], speed: -0.004, alpha: 0.15, label: 'ring3' },
+    { r: 0.72, w: 1.2, dash: [], speed: 0.0015, alpha: 0.12, label: 'ring4' },
+    { r: 0.78, w: 0.5, dash: [2,12], speed: -0.001, alpha: 0.10, label: 'ring5' },
+    { r: 0.85, w: 1.0, dash: [], speed: 0.0025, alpha: 0.08, label: 'ring6' },
+    { r: 0.92, w: 0.4, dash: [1,6], speed: -0.003, alpha: 0.06, label: 'ring7' },
+  ];
+  let angle = 0;
+  for (const cfg of configs) {
+    const ticks = [];
+    const tickCount = Math.floor(36 + cfg.r * 40);
+    for (let i = 0; i < tickCount; i++) {
+      const a = (i / tickCount) * Math.PI * 2;
+      const dotSize = 0.5 + Math.random() * 1.0;
+      const dotAlpha = 0.1 + Math.random() * 0.3;
+      ticks.push({ angle: a, size: dotSize, alpha: dotAlpha });
+    }
+    ringData.push({ ...cfg, ticks, angle: 0 });
+    angle += 0.3;
+  }
+}
+initRings();
+
+// ── Scanner ─────────────────────────────────────────────────
+const scanner = {
+  angle: 0,
+  speed: 0.004,
+  markers: [],
+  trail: [],
+};
+function initScanner() {
+  scanner.markers.length = 0;
+  for (let i = 0; i < 160; i++) {
+    const a = (i / 160) * Math.PI * 2;
+    scanner.markers.push({
+      angle: a,
+      alpha: 0.05 + Math.random() * 0.08,
+      size: 0.3 + Math.random() * 0.6,
+    });
+  }
+}
+initScanner();
+
+// ── Pulse Waves ─────────────────────────────────────────────
+const pulses = [];
+let pulseTimer = 0;
+
+// ── Floating BG Particles ───────────────────────────────────
+const bgParticles = [];
+function initBGParticles() {
+  bgParticles.length = 0;
+  for (let i = 0; i < 50; i++) {
+    bgParticles.push({
+      x: Math.random() * W, y: Math.random() * H,
+      vx: (Math.random() - 0.5) * 0.15,
+      vy: -0.05 - Math.random() * 0.1,
+      size: 0.5 + Math.random() * 1.5,
+      alpha: 0.02 + Math.random() * 0.06,
+      phase: Math.random() * Math.PI * 2,
+    });
+  }
+}
+initBGParticles();
+
+// ── Draw reactor frame ──────────────────────────────────────
+let frame = 0;
+
+function drawReactor() {
+  frame++;
+  const r = R;
+  if (r < 10) return;
+
+  ctx.clearRect(0, 0, W, H);
+
+  // ── BG grid (animated) ────────────────────────────────────
+  const gridOffset = (frame * 0.08) % 40;
+  ctx.save();
+  ctx.globalAlpha = 0.025;
+  ctx.strokeStyle = '#00bfff';
+  ctx.lineWidth = 0.5;
+  for (let x = gridOffset; x < W; x += 40) {
+    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke();
+  }
+  for (let y = gridOffset; y < H; y += 40) {
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke();
+  }
+  ctx.restore();
+
+  // ── Floating BG particles ─────────────────────────────────
+  for (const p of bgParticles) {
+    p.x += p.vx; p.y += p.vy;
+    if (p.y < -10) { p.y = H + 10; p.x = Math.random() * W; }
+    if (p.x < -10) p.x = W + 10;
+    if (p.x > W + 10) p.x = -10;
+    const twinkle = Math.sin(frame * 0.02 + p.phase) * 0.5 + 0.5;
+    const a = p.alpha * (0.5 + twinkle * 0.5);
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+    ctx.fillStyle = `rgba(0,191,255,${a.toFixed(3)})`;
+    ctx.fill();
+  }
+
+  // ── Pulse waves ───────────────────────────────────────────
+  pulseTimer += 0.016;
+  if (pulseTimer > 4.8) {
+    pulseTimer = 0;
+    pulses.push({ radius: 0, alpha: 0.5 });
+  }
+  for (let i = pulses.length - 1; i >= 0; i--) {
+    const pw = pulses[i];
+    pw.radius += 2.2;
+    pw.alpha *= 0.985;
+    if (pw.alpha < 0.005 || pw.radius > r * 1.8) {
+      pulses.splice(i, 1); continue;
+    }
+    ctx.beginPath();
+    ctx.arc(cx, cy, pw.radius, 0, Math.PI * 2);
+    ctx.strokeStyle = `rgba(0,191,255,${pw.alpha.toFixed(3)})`;
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+  }
+
+  ctx.save();
+  ctx.translate(cx, cy);
+
+  // ── Breathing ─────────────────────────────────────────────
+  const breathPhase = Math.sin(frame * 0.008) * 0.5 + 0.5; // 4s cycle
+  // ease-in-out
+  const breath = breathPhase < 0.5
+    ? 2 * breathPhase * breathPhase
+    : 1 - Math.pow(-2 * breathPhase + 2, 2) / 2;
+  const breatheScale = 0.88 + breath * 0.12;
+
+  // ── Rotation ──────────────────────────────────────────────
+  const rotY = frame * 0.0012;
+  const rotX = frame * 0.0006;
+
+  // ── 1) Energy Core ─────────────────────────────────────────
+  const corePulse = Math.sin(frame * 0.03) * 0.5 + 0.5;
+  const coreR = r * 0.10 * breatheScale;
+  const coreGlow = 0.7 + corePulse * 0.3;
+
+  // Outer glow
+  const grad = ctx.createRadialGradient(0, 0, 0, 0, 0, coreR * 3);
+  grad.addColorStop(0, `rgba(0,191,255,${(0.15 * coreGlow).toFixed(3)})`);
+  grad.addColorStop(0.4, `rgba(0,255,255,${(0.06 * coreGlow).toFixed(3)})`);
+  grad.addColorStop(1, 'rgba(0,191,255,0)');
+  ctx.beginPath();
+  ctx.arc(0, 0, coreR * 3, 0, Math.PI * 2);
+  ctx.fillStyle = grad;
+  ctx.fill();
+
+  // Core body
+  const coreGrad = ctx.createRadialGradient(0, 0, 0, 0, 0, coreR);
+  coreGrad.addColorStop(0, `rgba(255,255,255,${(0.9 * coreGlow).toFixed(3)})`);
+  coreGrad.addColorStop(0.3, `rgba(0,255,255,${(0.6 * coreGlow).toFixed(3)})`);
+  coreGrad.addColorStop(0.7, `rgba(0,191,255,${(0.4 * coreGlow).toFixed(3)})`);
+  coreGrad.addColorStop(1, `rgba(0,100,200,${(0.15 * coreGlow).toFixed(3)})`);
+  ctx.beginPath();
+  ctx.arc(0, 0, coreR, 0, Math.PI * 2);
+  ctx.fillStyle = coreGrad;
+  ctx.fill();
+
+  // Core bloom
+  ctx.shadowColor = '#00bfff';
+  ctx.shadowBlur = 40 * coreGlow;
+  ctx.beginPath();
+  ctx.arc(0, 0, coreR * 0.6, 0, Math.PI * 2);
+  ctx.fillStyle = `rgba(255,255,255,${(0.3 * coreGlow).toFixed(3)})`;
+  ctx.fill();
+  ctx.shadowBlur = 0;
+
+  // ── 2) Particle Cloud ──────────────────────────────────────
+  const sphereR = r * 0.55 * breatheScale;
+
+  for (const p of particles) {
+    // 3D position with breathing + rotation
+    const rad = p.baseR * sphereR;
+    const theta = p.theta + frame * p.speed * p.dir + Math.sin(frame * 0.005 + p.phase) * 0.02;
+    const phi = p.phi + Math.cos(frame * 0.004 + p.phase) * 0.01;
+
+    // 3D coords
+    let x = rad * Math.sin(phi) * Math.cos(theta);
+    let y = rad * Math.cos(phi);
+    let z = rad * Math.sin(phi) * Math.sin(theta);
+
+    // Rotate Y
+    const cosY = Math.cos(rotY), sinY = Math.sin(rotY);
+    let x1 = x * cosY - z * sinY;
+    let z1 = x * sinY + z * cosY;
+    x = x1; z = z1;
+
+    // Rotate X
+    const cosX = Math.cos(rotX), sinX = Math.sin(rotX);
+    let y1 = y * cosX - z * sinX;
+    z = y * sinX + z * cosX;
+    y = y1;
+
+    // Perspective
+    const perspective = 600;
+    const scale = perspective / (perspective + z);
+    const px = x * scale;
+    const py = y * scale;
+    const depthAlpha = (z + sphereR) / (sphereR * 2);
+
+    // Breath proximity to core
+    const distFromCenter = Math.sqrt(x * x + y * y + z * z) / sphereR;
+    const innerGlow = 1.0 - Math.min(1, distFromCenter);
+
+    const alpha = (0.08 + 0.25 * (1 - depthAlpha) + 0.15 * innerGlow) * (0.8 + breath * 0.2);
+    const sz = p.size * scale * (0.4 + innerGlow * 0.6);
+
+    ctx.beginPath();
+    ctx.arc(px, py, sz, 0, Math.PI * 2);
+    const bright = 0.3 + 0.7 * (1 - depthAlpha);
+    ctx.fillStyle = `rgba(0,${Math.floor(200 * bright)},255,${alpha.toFixed(3)})`;
+    ctx.fill();
+
+    // Tiny bright highlight on some
+    if (p.size > 1.8 && depthAlpha < 0.5) {
+      ctx.beginPath();
+      ctx.arc(px, py, sz * 0.3, 0, Math.PI * 2);
+      ctx.fillStyle = `rgba(255,255,255,${(alpha * 0.4).toFixed(3)})`;
+      ctx.fill();
+    }
+  }
+
+  // ── 3) Circular Rings ─────────────────────────────────────
+  for (const ring of ringData) {
+    ring.angle += ring.speed;
+    const ringRadius = ring.r * r * breatheScale;
+    const a = ring.alpha * (0.6 + 0.4 * (1 - breatheScale));
+
+    ctx.save();
+    ctx.globalAlpha = a;
+    ctx.strokeStyle = '#00bfff';
+    ctx.lineWidth = ring.w;
+    ctx.setLineDash(ring.dash);
+    ctx.beginPath();
+    ctx.arc(0, 0, ringRadius, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+
+    // Ticks on rings with dots
+    if (ring.ticks && ring.ticks.length > 0) {
+      for (const tick of ring.ticks) {
+        const tickAngle = tick.angle + ring.angle;
+        const tx = ringRadius * Math.cos(tickAngle);
+        const ty = ringRadius * Math.sin(tickAngle);
+        const tickAlpha = tick.alpha * a;
+        ctx.beginPath();
+        ctx.arc(tx, ty, tick.size, 0, Math.PI * 2);
+        ctx.fillStyle = `rgba(150,230,255,${tickAlpha.toFixed(3)})`;
+        ctx.fill();
+      }
+    }
+
+    // Moving dot on some rings
+    if (ring.label === 'ring1' || ring.label === 'ring4') {
+      const dotAngle = ring.angle * 2.3;
+      const dx = ringRadius * Math.cos(dotAngle);
+      const dy = ringRadius * Math.sin(dotAngle);
+      ctx.beginPath();
+      ctx.arc(dx, dy, 2.5, 0, Math.PI * 2);
+      ctx.fillStyle = `rgba(255,255,255,${(a * 0.8).toFixed(3)})`;
+      ctx.shadowColor = '#00bfff';
+      ctx.shadowBlur = 8;
+      ctx.fill();
+      ctx.shadowBlur = 0;
+    }
+  }
+
+  // ── 4) Outer Scanner Ring ──────────────────────────────────
+  scanner.angle += scanner.speed;
+  const scanR = r * 0.95 * breatheScale;
+
+  // Scanner markers
+  for (const m of scanner.markers) {
+    const ma = m.angle + scanner.angle * 0.2;
+    const mx = scanR * Math.cos(ma);
+    const my = scanR * Math.sin(ma);
+    const mAlpha = m.alpha * (0.5 + 0.5 * Math.sin(frame * 0.01 + ma));
+    ctx.beginPath();
+    ctx.arc(mx, my, m.size, 0, Math.PI * 2);
+    ctx.fillStyle = `rgba(180,230,255,${mAlpha.toFixed(3)})`;
+    ctx.fill();
+  }
+
+  // Scanner scan line (bright beam)
+  const scanAngle = scanner.angle * 3;
+  ctx.save();
+  ctx.shadowColor = '#00ffff';
+  ctx.shadowBlur = 20;
+  ctx.beginPath();
+  ctx.moveTo(0, 0);
+  ctx.arc(0, 0, scanR, scanAngle - 0.03, scanAngle + 0.03);
+  ctx.closePath();
+  const scanGrad = ctx.createRadialGradient(0, 0, 0, 0, 0, scanR);
+  scanGrad.addColorStop(0, 'rgba(0,255,255,0.08)');
+  scanGrad.addColorStop(0.8, 'rgba(0,255,255,0.02)');
+  scanGrad.addColorStop(1, 'rgba(0,255,255,0)');
+  ctx.fillStyle = scanGrad;
+  ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.restore();
+
+  // Scan bright edge
+  const sdx = scanR * Math.cos(scanAngle);
+  const sdy = scanR * Math.sin(scanAngle);
+  ctx.beginPath();
+  ctx.arc(sdx, sdy, 3, 0, Math.PI * 2);
+  ctx.fillStyle = `rgba(0,255,255,${(0.4 + 0.3 * Math.sin(frame * 0.05)).toFixed(3)})`;
+  ctx.shadowColor = '#00ffff';
+  ctx.shadowBlur = 25;
+  ctx.fill();
+  ctx.shadowBlur = 0;
+
+  // Scanner thin line
+  ctx.beginPath();
+  ctx.moveTo(0, 0);
+  ctx.lineTo(sdx, sdy);
+  ctx.strokeStyle = `rgba(0,255,255,${(0.04 + 0.02 * Math.sin(frame * 0.05)).toFixed(3)})`;
+  ctx.lineWidth = 0.5;
+  ctx.stroke();
+
+  ctx.restore();
+
+  requestAnimationFrame(drawReactor);
+}
+
+drawReactor();
+
+// ════════════════════════════════════════════════════════════════
+// 2. CLOCK
+// ════════════════════════════════════════════════════════════════
+function pad(n) { return n.toString().padStart(2, '0'); }
+
+function updateClock() {
+  const now = new Date();
+  document.getElementById('clock-display').textContent =
+    pad(now.getHours()) + ':' + pad(now.getMinutes()) + ':' + pad(now.getSeconds());
+  document.getElementById('date-display').textContent =
+    now.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' }).toUpperCase();
+}
+updateClock();
+setInterval(updateClock, 1000);
+
+// ════════════════════════════════════════════════════════════════
+// 3. SYSTEM METRICS (left panel)
+// ════════════════════════════════════════════════════════════════
+const metricDefs = [
+  { id: 'cpu', label: 'CPU', val: '0%', pct: 0, color: '' },
+  { id: 'mem', label: 'MEM', val: '0%', pct: 0, color: '' },
+  { id: 'gpu', label: 'GPU', val: 'N/A', pct: 0, color: '' },
+  { id: 'lat', label: 'LATENCY', val: '—', pct: 0, color: '' },
+  { id: 'tmp', label: 'TEMP', val: '—', pct: 0, color: '' },
+  { id: 'pwr', label: 'POWER', val: '—', pct: 0, color: '' },
+];
+
+function renderMetrics() {
+  const el = document.getElementById('metricsList');
+  el.innerHTML = metricDefs.map(m => `
+    <div class="metric-row">
+      <span class="label">${m.label}</span>
+      <div class="bar-wrap"><div class="bar-fill ${m.color}" style="width:${m.pct}%"></div></div>
+      <span class="value" id="m-${m.id}">${m.val}</span>
+    </div>
+  `).join('');
+}
+renderMetrics();
+
+function setMetric(id, val, pct, color = '') {
+  const def = metricDefs.find(m => m.id === id);
+  if (!def) return;
+  def.val = val; def.pct = Math.min(100, Math.max(0, pct)); def.color = color;
+  const vEl = document.getElementById('m-' + id);
+  if (vEl) vEl.textContent = val;
+  // Find the bar-fill in the row
+  const rows = document.getElementById('metricsList').children;
+  for (let i = 0; i < rows.length; i++) {
+    const def2 = metricDefs[i];
+    if (def2 && def2.id === id) {
+      const fill = rows[i].querySelector('.bar-fill');
+      if (fill) { fill.style.width = def2.pct + '%'; fill.className = 'bar-fill ' + color; }
+      break;
+    }
+  }
+}
+
+// ════════════════════════════════════════════════════════════════
+// 4. WAVEFORM
+// ════════════════════════════════════════════════════════════════
+const wfCanvas = document.getElementById('waveform');
+const wfCtx = wfCanvas.getContext('2d');
+let wfW, wfH;
+
+function resizeWF() {
+  const rect = wfCanvas.parentElement.getBoundingClientRect();
+  wfW = wfCanvas.width = rect.width;
+  wfH = wfCanvas.height = rect.height;
+}
+resizeWF();
+window.addEventListener('resize', resizeWF);
+
+const wfBars = 48;
+const wfHeights = new Float32Array(wfBars);
+
+function drawWaveform() {
+  wfCtx.clearRect(0, 0, wfW, wfH);
+
+  // Smooth toward random targets (simulates mic input)
+  for (let i = 0; i < wfBars; i++) {
+    const target = Math.random() * 0.3 + 0.05;
+    wfHeights[i] += (target - wfHeights[i]) * 0.12;
+  }
+
+  const barW = wfW / wfBars;
+  const mid = wfH / 2;
+
+  for (let i = 0; i < wfBars; i++) {
+    const h = wfHeights[i] * wfH * 0.8;
+    const x = i * barW;
+    const alpha = 0.15 + 0.35 * (1 - i / wfBars);
+    wfCtx.fillStyle = `rgba(0,191,255,${alpha.toFixed(3)})`;
+    wfCtx.fillRect(x + 0.5, mid - h / 2, barW - 1, h);
+    // Glow line
+    if (i % 3 === 0) {
+      wfCtx.fillStyle = `rgba(0,255,255,${(alpha * 0.3).toFixed(3)})`;
+      wfCtx.fillRect(x + 1, mid - h / 2, 1, h);
+    }
+  }
+  requestAnimationFrame(drawWaveform);
+}
+drawWaveform();
+
+// ════════════════════════════════════════════════════════════════
+// 5. UPTIME COUNTER
+// ════════════════════════════════════════════════════════════════
+let startTime = Date.now();
+function updateUptime() {
+  const elapsed = Math.floor((Date.now() - startTime) / 1000);
+  const h = Math.floor(elapsed / 3600);
+  const m = Math.floor((elapsed % 3600) / 60);
+  const s = elapsed % 60;
+  document.getElementById('uptimeVal').textContent =
+    pad(h) + ':' + pad(m) + ':' + pad(s);
+}
+setInterval(updateUptime, 1000);
+updateUptime();
+
+// ════════════════════════════════════════════════════════════════
+// 6. LOGS
+// ════════════════════════════════════════════════════════════════
+const logEl = document.getElementById('logContainer');
+let logCount = 0;
+
+function addLog(text, tag = 'sys') {
+  const now = new Date();
+  const ts = '[' + pad(now.getHours()) + ':' + pad(now.getMinutes()) + ':' + pad(now.getSeconds()) + ']';
+  const line = document.createElement('div');
+  line.className = 'line';
+  line.innerHTML = `<span class="ts">${ts}</span><span class="tag ${tag}">◆</span> ${text}`;
+  logEl.appendChild(line);
+  logCount++;
+  if (logCount > 40) {
+    logEl.removeChild(logEl.firstChild);
+    logCount--;
+  }
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
+// ════════════════════════════════════════════════════════════════
+// 7. COMMAND INPUT (toggle with backtick / ctrl+k)
+// ════════════════════════════════════════════════════════════════
+const cmdOverlay = document.getElementById('cmdOverlay');
+const cmdInput = document.getElementById('cmdInput');
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === '`' || (e.ctrlKey && e.key === 'k')) {
+    e.preventDefault();
+    cmdOverlay.classList.toggle('show');
+    if (cmdOverlay.classList.contains('show')) cmdInput.focus();
+  }
+});
+
+cmdInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    const val = cmdInput.value.trim();
+    if (val) {
+      addLog(val, 'ok');
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'command', text: val }));
+      }
+      cmdInput.value = '';
+    }
+    cmdOverlay.classList.remove('show');
+  }
+  if (e.key === 'Escape') cmdOverlay.classList.remove('show');
+});
+
+// ════════════════════════════════════════════════════════════════
+// 8. WEBSOCKET BRIDGE (compatible with existing server)
+// ════════════════════════════════════════════════════════════════
+const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+const token = sessionStorage.getItem('jarvis_token') || '';
+const wsUrl = proto + '//' + location.host + '/ws?token=' + encodeURIComponent(token);
+let ws = null;
+
+function connectWS() {
+  if (!token) { document.getElementById('session-id').textContent = 'NO TOKEN'; return; }
+  ws = new WebSocket(wsUrl);
+  ws.onopen = () => {
+    addLog('WebSocket connected', 'ok');
+    document.getElementById('session-id').textContent = 'SID: ' + token.slice(0, 8);
+  };
+  ws.onclose = () => {
+    addLog('WebSocket disconnected', 'err');
+    setTimeout(connectWS, 3000);
+  };
+  ws.onmessage = (ev) => {
+    try {
+      const msg = JSON.parse(ev.data);
+      handleMessage(msg);
+    } catch (e) { /* ignore */ }
+  };
+}
+
+function handleMessage(msg) {
+  switch (msg.type) {
+    case 'system_metrics':
+      if (msg.cpu !== undefined) setMetric('cpu', Math.round(msg.cpu) + '%', msg.cpu, msg.cpu > 80 ? 'crit' : msg.cpu > 55 ? 'warn' : '');
+      if (msg.ram !== undefined) setMetric('mem', Math.round(msg.ram) + '%', msg.ram, msg.ram > 80 ? 'crit' : msg.ram > 55 ? 'warn' : '');
+      if (msg.gpu !== undefined) setMetric('gpu', Math.round(msg.gpu) + '%', msg.gpu);
+      if (msg.latency !== undefined) setMetric('lat', (msg.latency * 1000).toFixed(0) + 'ms', Math.min(100, msg.latency * 200));
+      if (msg.temp !== undefined) setMetric('tmp', Math.round(msg.temp) + '°C', Math.min(100, msg.temp / 1.2));
+      break;
+    case 'log':
+      if (msg.speaker === 'jarvis') addLog(msg.text.slice(0, 60), 'ok');
+      break;
+    case 'sys':
+      addLog(msg.text, 'sys');
+      break;
+    case 'status':
+      document.getElementById('status-badge').textContent = (msg.state || '').toLowerCase();
+      break;
+  }
+}
+
+// Periodic system metrics poll
+setInterval(() => {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ type: 'get_system' }));
+  }
+}, 5000);
+
+// Connect
+if (token) {
+  setTimeout(connectWS, 500);
+} else {
+  document.getElementById('session-id').textContent = 'LOCAL MODE';
+  // Simulate metrics locally
+  setMetric('cpu', '12%', 12);
+  setMetric('mem', '34%', 34);
+  setMetric('gpu', 'N/A', 0);
+  setMetric('lat', '8ms', 4);
+  setMetric('tmp', '44°C', 37);
+  setMetric('pwr', '78W', 39);
+  addLog('local mode — no backend', 'sys');
+}
+
+// ════════════════════════════════════════════════════════════════
+// 9. TOAST
+// ════════════════════════════════════════════════════════════════
+function showToast(text, ms = 4000) {
+  const el = document.getElementById('toast');
+  el.textContent = text;
+  el.classList.add('show');
+  clearTimeout(showToast._t);
+  showToast._t = setTimeout(() => el.classList.remove('show'), ms);
+}
+
+// ════════════════════════════════════════════════════════════════
+// 10. RESIZE HANDLER for bg particles
+// ════════════════════════════════════════════════════════════════
+window.addEventListener('resize', () => {
+  for (const p of bgParticles) {
+    p.x = Math.random() * W;
+    p.y = Math.random() * H;
+  }
+});
+
+console.log('J.A.R.V.I.S Command Deck v3.0 — holographic interface active');
+</script>
+</body>
+</html>

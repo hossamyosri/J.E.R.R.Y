@@ -1,0 +1,21 @@
+{
+    "include": [
+        "core/",
+        "tests/",
+        "main.py",
+        "dashboard/server.py",
+        "actions/web_search.py",
+        "memory/memory_manager.py",
+        "core/log_setup.py"
+    ],
+    "exclude": [
+        "actions/",
+        "ui.py"
+    ],
+    "typeCheckingMode": "basic",
+    "reportMissingImports": "warning",
+    "reportMissingTypeStubs": "none",
+    "reportUnknownMemberType": "none",
+    "pythonVersion": "3.12",
+    "pythonPlatform": "Windows"
+}

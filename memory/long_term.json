@@ -1,0 +1,31 @@
+{
+  "identity": {
+    "language": {
+      "value": "Arabic",
+      "updated": "2026-08-02"
+    },
+    "full_name": {
+      "value": "Hossam",
+      "updated": "2026-07-29"
+    },
+    "job": {
+      "value": "Information Technology Specialist, Engineer",
+      "updated": "2026-07-30"
+    }
+  },
+  "preferences": {},
+  "projects": {},
+  "relationships": {
+    "has_daughter": {
+      "value": "True",
+      "updated": "2026-07-30"
+    },
+    "daughter_name": {
+      "value": "Rim",
+      "updated": "2026-07-30"
+    }
+  },
+  "wishes": {},
+  "notes": {},
+  "sessions": []
+}
