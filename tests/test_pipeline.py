@@ -1,6 +1,8 @@
 """Tests for core.pipeline — StateMachine and Pipeline."""
 
 from core.pipeline import State, StateMachine, Pipeline, state_to_view
+from core.skills.base import Skill, SkillContext, SkillResult
+from core.skills.registry import SkillRegistry
 
 
 class TestStateMachine:
@@ -125,3 +127,183 @@ class TestPipeline:
         p = Pipeline()
         assert p.bus is not None
         assert p.sm.bus is not None
+
+
+class _EchoSkill(Skill):
+    name = "echo"
+    description = "Echoes the input back."
+    trigger_patterns = Skill.keyword_patterns("echo")
+
+    def execute(self, context):
+        return SkillResult(success=True, response=f"echo: {context.text}")
+
+
+class _LlmTracker:
+    """Records calls so the fallback-to-LLM path can be asserted."""
+
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, text):
+        self.calls.append(text)
+        return f"llm says: {text}"
+
+
+class TestPipelineSkillFallback:
+    def _pipeline(self, tracker):
+        registry = SkillRegistry(load=False)
+        registry.register(_EchoSkill())
+        return Pipeline(skills=registry, fallback_llm=tracker)
+
+    def test_skill_handles_before_llm(self):
+        tracker = _LlmTracker()
+        p = self._pipeline(tracker)
+        p.start()
+
+        reply = p.process_input("please echo this")
+
+        assert reply == "echo: please echo this"
+        assert tracker.calls == []  # LLM never called
+
+    def test_falls_back_to_llm_when_no_skill_matches(self):
+        tracker = _LlmTracker()
+        p = self._pipeline(tracker)
+        p.start()
+
+        reply = p.process_input("what is the capital of France?")
+
+        assert reply == "llm says: what is the capital of France?"
+        assert tracker.calls == ["what is the capital of France?"]
+
+    def test_skill_reply_emitted_via_bus(self):
+        tracker = _LlmTracker()
+        p = self._pipeline(tracker)
+        texts = []
+        p.observe_text(texts.append)
+        p.start()
+
+        p.process_input("please echo hello")
+        p.bus.drain()
+
+        assert texts == ["echo: please echo hello"]
+
+    def test_llm_reply_emitted_via_bus(self):
+        tracker = _LlmTracker()
+        p = self._pipeline(tracker)
+        texts = []
+        p.observe_text(texts.append)
+        p.start()
+
+        p.process_input("anything at all")
+        p.bus.drain()
+
+        assert texts == ["llm says: anything at all"]
+
+    def test_transitions_through_thinking_back_to_listening(self):
+        tracker = _LlmTracker()
+        p = self._pipeline(tracker)
+        p.start()
+        assert p.sm.state == State.LISTENING
+
+        p.process_input("please echo hi")
+
+        assert p.sm.state == State.LISTENING
+
+
+class _ActionRouter:
+    """Fake intent router that always emits a single fixed SkillResult."""
+
+    def __init__(self, result):
+        self.result = result
+
+    def route(self, text):
+        return self.result
+
+
+class TestPipelineActionDispatch:
+    """Action-bearing intents must execute, never just answer with canned text."""
+
+    @staticmethod
+    def _action_result(action="open_app", response="Opening notepad.", app="notepad"):
+        return SkillResult(
+            success=True,
+            response=response,
+            data={"intent": action, "action": action, "has_action": True, "app": app},
+        )
+
+    def test_action_intent_falls_through_to_skills(self):
+        registry = SkillRegistry(load=False)
+        registry.register(_EchoSkill())
+        router = _ActionRouter(self._action_result())
+        p = Pipeline(skills=registry, intent_router=router, fallback_llm=_LlmTracker())
+        p.start()
+
+        reply = p.process_input("please echo this")
+
+        # The skill ran and produced the reply — the router's canned text
+        # ("Opening notepad.") was NOT returned for an action-bearing intent.
+        assert reply == "echo: please echo this"
+
+    def test_action_intent_invokes_injected_dispatcher_when_no_skill(self):
+        calls = []
+
+        def dispatcher(action_id, data):
+            calls.append((action_id, data["app"]))
+            return "Opened notepad."
+
+        router = _ActionRouter(self._action_result(app="notepad"))
+        p = Pipeline(
+            skills=SkillRegistry(load=False),
+            intent_router=router,
+            fallback_llm=_LlmTracker(),
+            action_dispatcher=dispatcher,
+        )
+        p.start()
+
+        reply = p.process_input("open notepad")
+
+        assert calls == [("open_app", "notepad")]
+        assert reply == "Opened notepad."
+
+    def test_action_intent_keeps_canned_reply_without_executor(self):
+        router = _ActionRouter(self._action_result())
+        p = Pipeline(
+            skills=SkillRegistry(load=False),
+            intent_router=router,
+            fallback_llm=_LlmTracker(),
+        )
+        p.start()
+
+        reply = p.process_input("open notepad")
+
+        assert reply == "Opening notepad."  # degraded fallback, LLM not called
+
+    def test_text_only_intent_still_wins_over_skills(self):
+        registry = SkillRegistry(load=False)
+        registry.register(_EchoSkill())
+        result = SkillResult(
+            success=True,
+            response="The time is 12:00 PM.",
+            data={"intent": "time", "action": "time", "has_action": False},
+        )
+        router = _ActionRouter(result)
+        p = Pipeline(skills=registry, intent_router=router, fallback_llm=_LlmTracker())
+        p.start()
+
+        reply = p.process_input("what time is it")
+
+        # Pure-text intents keep the fast path: router reply, skill not consulted.
+        assert reply == "The time is 12:00 PM."
+
+    def test_action_dispatcher_can_be_set_after_construction(self):
+        p = Pipeline(skills=SkillRegistry(load=False))
+        calls = []
+
+        def dispatcher(action_id, data):
+            calls.append(action_id)
+            return "done"
+
+        p.action_dispatcher = dispatcher
+
+        assert p.action_dispatcher("mute", {}) == "done"
+        assert calls == ["mute"]

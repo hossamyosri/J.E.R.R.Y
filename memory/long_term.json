@@ -1,7 +1,7 @@
 {
   "identity": {
     "language": {
-      "value": "English",
+      "value": "Arabic",
       "updated": "2026-08-03"
     },
     "full_name": {
@@ -30,7 +30,7 @@
   "sessions": [
     {
       "date": "2026-08-03",
-      "summary": "User: مرحبا جريمه\nJ.E.R.R.Y: أهلا بك يا حسام، كيف يمكنني مساعدتك اليوم؟\nUser: Why you reach you? What?\nJ.E.R.R.Y: I am unable to understand the request, sir. Could you please clarify?\nUser: why who are you\nJ.E.R.R.Y: I am J.E.R.R.Y., your professional and efficient assistant, sir",
+      "summary": "User: हेलो शेर\nJ.E.R.R.Y: Welcome sir. J.E.R.R.Y. at your service.\nUser: . Do you see my screen?\nJ.E.R.R.Y: I'm looking at your screen now, sir.\nJ.E.R.R.Y: Yes, sir. I see your screen. You are watching a YouTube video for Tamer Ashour, titled \"Sahebt El Saada\" and \"W Men Bokra\".\n",
       "language": "en"
     }
   ]

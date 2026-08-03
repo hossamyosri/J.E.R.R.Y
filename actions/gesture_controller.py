@@ -31,6 +31,7 @@ class Gesture(enum.Enum):
     SWIPE_R = "swipe_right"
     SPREAD  = "spread"
     POINT   = "point"
+    THUMBS_UP = "thumbs_up"
 
 
 class GestureController:
@@ -218,6 +219,10 @@ class GestureController:
             # For now just return pinch
             return Gesture.PINCH, data
 
+        # Thumbs up: thumb extended, all other fingers curled
+        if fingers[0] and not any(fingers[1:]):
+            return Gesture.THUMBS_UP, data
+
         if extended_count <= 1:
             return Gesture.GRAB, data
 
@@ -274,6 +279,7 @@ class GestureController:
             Gesture.SWIPE_L: "SWIPE L",
             Gesture.SWIPE_R: "SWIPE R",
             Gesture.POINT: "POINT",
+            Gesture.THUMBS_UP: "THUMBS UP",
         }
         label = gesture_text.get(self._last_gesture, "")
         if label:

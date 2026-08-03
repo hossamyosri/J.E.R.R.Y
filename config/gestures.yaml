@@ -1,0 +1,83 @@
+# config/gestures.yaml
+#
+# Gesture → action mapping for Mark-L.
+#
+# The gesture action mapper (core/vision/gesture_actions.py) turns a
+# recognized MediaPipe hand gesture into an assistant action using this file
+# — add, tweak or disable mappings here WITHOUT touching code.
+#
+# Structure:
+#   default_cooldown - fallback debounce (seconds) when an entry omits
+#                      `cooldown`.  Holds off repeated triggers while a pose
+#                      is held (default 1.5s per gesture type).
+#   aliases          - extra gesture names that resolve to a canonical entry
+#                      (e.g. `open_palm` is MediaPipe's common name for the
+#                      `spread` pose emitted by the gesture controller).
+#   gestures         - the mapping table.  Keys are gesture names as emitted
+#                      by actions/gesture_controller.py, lowercased:
+#                      pinch, grab, drag, swipe_left, swipe_right, spread,
+#                      point, thumbs_up.  Each entry supports:
+#                      action   - machine-readable action id consumed by
+#                                 `dispatch_action()` in the same module:
+#                                 wake, sleep, mute_toggle, view_next,
+#                                 view_prev, confirm, dismiss, volume_up,
+#                                 volume_down, open_settings, ...  Unknown ids
+#                                 are ignored (the HUD flash still confirms
+#                                 the trigger).
+#                      label    - short text flashed on the HUD on trigger.
+#                      response - optional reply text (SkillResult.response).
+#                      cooldown - debounce seconds for THIS gesture (>= 0).
+#                      enabled  - false to disable an entry without deleting it.
+#                      params   - optional dict passed through to dispatch.
+
+default_cooldown: 1.5
+
+aliases:
+  open_palm: spread
+
+gestures:
+  pinch:
+    action: wake
+    label: WAKE
+    response: "Waking up."
+    cooldown: 1.5
+
+  spread:
+    action: mute_toggle
+    label: MUTE
+    response: "Microphone toggled."
+    cooldown: 1.5
+
+  thumbs_up:
+    action: confirm
+    label: CONFIRM
+    response: "Confirmed."
+    cooldown: 1.5
+
+  point:
+    action: dismiss
+    label: DISMISS
+    response: "Dismissed."
+    cooldown: 1.5
+
+  swipe_left:
+    action: view_prev
+    label: "VIEW ◀"
+    cooldown: 1.0
+
+  swipe_right:
+    action: view_next
+    label: "VIEW ▶"
+    cooldown: 1.0
+
+  grab:
+    action: sleep
+    label: SLEEP
+    response: "Going to sleep."
+    cooldown: 1.5
+
+  drag:
+    action: open_settings
+    label: SETTINGS
+    response: "Opening settings."
+    cooldown: 2.0

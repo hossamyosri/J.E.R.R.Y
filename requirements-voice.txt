@@ -1,0 +1,43 @@
+# ── Optional voice dependencies ─────────────────────────────────────────────
+# Local wake word detection + local speech-to-text.
+#
+# Install with:   pip install -r requirements-voice.txt
+#
+# openWakeWord     — offline wake word detection (fully local, no API key).
+#                    Defaults to the tflite runtime; on Windows + Python 3.12
+#                    (where tflite-runtime has no wheel) core/voice/wake_word.py
+#                    falls back to the ONNX backend, so onnxruntime is pinned
+#                    here explicitly rather than relying on openwakeword pulling
+#                    it in as an optional extra.
+# faster-whisper   — offline Whisper transcription (core.stt.WhisperSTT).
+# vosk             — offline streaming transcription (core.stt.VoskSTT).
+# webrtcvad        — low-latency barge-in voice-activity detection while the
+#                    assistant is speaking (falls back to RMS-energy VAD).
+#
+# numpy / sounddevice are already in requirements.txt but listed here so this
+# file is self-contained.
+#
+# NOTE: openWakeWord is REQUIRED for wake word mode (wake_word_enabled: true
+# in config.yaml).  If it is missing, the app logs a clear fallback message and
+# push-to-talk still works without it.
+
+openwakeword>=0.6.0
+onnxruntime>=1.16.0
+faster-whisper>=1.0.0
+vosk>=0.3.45
+webrtcvad>=2.0.10
+numpy>=1.24
+sounddevice>=0.4.6
+
+# ── Local text-to-speech (core/tts.py) ──────────────────────────────────────
+# edge-tts     — default engine (tts_engine: edgetts in config.yaml). REQUIRED
+#                for local voice replies over the wake-word / push-to-talk
+#                path.  core/tts.py imports it lazily and unguarded.
+# miniaudio    — decodes the edge-tts MP3 stream for playback.
+# Kokoro stack — optional fully-offline engine (tts_engine: kokoro):
+#                pip install kokoro>=0.9 soundfile torch
+#                (torch alone is ~2 GB — install only if you want offline TTS;
+#                 kokoro import already auto-upgrades on version mismatch.)
+
+edge-tts>=6.1.10
+miniaudio>=1.60

@@ -7,7 +7,6 @@ Migration from the legacy *api_keys.json* is one-way and creates a
 from __future__ import annotations
 
 import json
-import logging
 import os
 import shutil
 import sys
@@ -17,8 +16,9 @@ from pathlib import Path
 from typing import Any
 
 from core.events import EventBus
+from core.logging_setup import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 def get_base_dir() -> Path:
@@ -32,6 +32,18 @@ CONFIG_DIR = BASE_DIR / "config"
 CONFIG_YAML = CONFIG_DIR / "config.yaml"
 API_KEYS_PATH = CONFIG_DIR / "api_keys.json"
 
+# Order in which the news mode tries its sources. Tunable per-installation via
+# ``news_sources`` in config.yaml (e.g. to drop "gemini" during quota pressure).
+DEFAULT_NEWS_SOURCES = ["gemini", "newsapi", "duckduckgo", "brave", "rss"]
+
+# Default no-API-key RSS fallback feeds. "{query}" is substituted with the
+# URL-encoded search term; general feeds are filtered client-side by the query.
+DEFAULT_NEWS_RSS_FEEDS = [
+    "https://news.google.com/rss/search?q={query}&hl=en-US&gl=US&ceid=US:en",
+    "https://feeds.bbci.co.uk/news/world/rss.xml",
+    "https://feeds.npr.org/1004/rss.xml",
+]
+
 
 def _backup_legacy_config():
     """One-shot backup of api_keys.json before first migration."""
@@ -42,9 +54,16 @@ def _backup_legacy_config():
         return
     try:
         shutil.copy2(str(API_KEYS_PATH), str(backup))
-        logger.info("Backed up api_keys.json → api_keys.json.backup")
+        logger.info(
+            "Backed up api_keys.json → api_keys.json.backup",
+            context={"source": str(API_KEYS_PATH), "backup": str(backup)},
+        )
     except Exception as e:
-        logger.warning("Could not back up api_keys.json: %s", e)
+        logger.warning(
+            "Could not back up api_keys.json: %s",
+            e,
+            context={"source": str(API_KEYS_PATH)},
+        )
 
 
 def _load_json_safe(path: Path) -> dict:
@@ -59,7 +78,13 @@ class AppConfig:
     stt_engine: str = "whisper"
     stt_model: str = "base"
     stt_language: str = "en"
+    wake_word_enabled: bool = False
+    wake_word: str = "hey_jarvis"
     wake_sensitivity: float = 0.5
+    push_to_talk_key: str = "F9"
+
+    barge_in_enabled: bool = True
+    barge_in_debounce_ms: int = 300
 
     llm_provider: str = "ollama"
     llm_url: str = "http://localhost:11434"
@@ -80,9 +105,17 @@ class AppConfig:
     ui_color: str = "#00d4ff"
     theme: str = ""
     gemini_api_key: str = ""
+    newsapi_api_key: str = ""
+    news_sources: list[str] = field(
+        default_factory=lambda: list(DEFAULT_NEWS_SOURCES)
+    )
+    news_rss_feeds: list[str] = field(
+        default_factory=lambda: list(DEFAULT_NEWS_RSS_FEEDS)
+    )
     os_system: str = ""
     morning_brief_enabled: bool = True
     camera_index: int = 0
+    allow_degraded_start: bool = False
 
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _bus: EventBus = field(default_factory=EventBus, repr=False)
@@ -105,7 +138,11 @@ class AppConfig:
                 if hasattr(self, k) and v is not None:
                     setattr(self, k, v)
         except Exception as e:
-            logger.error("Failed to load config.yaml: %s", e)
+            logger.error(
+                "Failed to load config.yaml: %s",
+                e,
+                context={"file": str(CONFIG_YAML)},
+            )
 
     def _load_api_keys(self):
         if not API_KEYS_PATH.exists():
@@ -117,7 +154,11 @@ class AppConfig:
                 if hasattr(self, snake) and v is not None:
                     setattr(self, snake, v)
         except Exception as e:
-            logger.error("Failed to load api_keys.json: %s", e)
+            logger.error(
+                "Failed to load api_keys.json: %s",
+                e,
+                context={"file": str(API_KEYS_PATH)},
+            )
 
     def save(self):
         with self._lock:
@@ -125,7 +166,12 @@ class AppConfig:
                 "stt_engine": self.stt_engine,
                 "stt_model": self.stt_model,
                 "stt_language": self.stt_language,
+                "wake_word_enabled": self.wake_word_enabled,
+                "wake_word": self.wake_word,
                 "wake_sensitivity": self.wake_sensitivity,
+                "push_to_talk_key": self.push_to_talk_key,
+                "barge_in_enabled": self.barge_in_enabled,
+                "barge_in_debounce_ms": self.barge_in_debounce_ms,
                 "llm_provider": self.llm_provider,
                 "llm_url": self.llm_url,
                 "llm_model": self.llm_model,
@@ -142,8 +188,11 @@ class AppConfig:
                 "user_name": self.user_name,
                 "ui_color": self.ui_color,
                 "theme": self.theme,
+                "news_sources": self.news_sources,
+                "news_rss_feeds": self.news_rss_feeds,
                 "morning_brief_enabled": self.morning_brief_enabled,
                 "camera_index": self.camera_index,
+                "allow_degraded_start": self.allow_degraded_start,
             }
             CONFIG_DIR.mkdir(parents=True, exist_ok=True)
             try:
@@ -160,6 +209,7 @@ class AppConfig:
 
             api_data = _load_json_safe(API_KEYS_PATH)
             api_data["gemini_api_key"] = self.gemini_api_key
+            api_data["newsapi_api_key"] = self.newsapi_api_key
             api_data["assistant_name"] = self.assistant_name
             api_data["user_name"] = self.user_name
             api_data["os_system"] = self.os_system
@@ -201,6 +251,30 @@ class AppConfig:
 
     def is_muted(self) -> bool:
         return self.mute
+
+    def is_wake_word_enabled(self) -> bool:
+        return self.wake_word_enabled
+
+    def get_wake_word(self) -> str:
+        return self.wake_word or "hey_jarvis"
+
+    def get_wake_sensitivity(self) -> float:
+        try:
+            return float(self.wake_sensitivity)
+        except (TypeError, ValueError):
+            return 0.5
+
+    def get_push_to_talk_key(self) -> str:
+        return self.push_to_talk_key or "F9"
+
+    def is_barge_in_enabled(self) -> bool:
+        return self.barge_in_enabled
+
+    def get_barge_in_debounce(self) -> int:
+        try:
+            return max(50, int(self.barge_in_debounce_ms))
+        except (TypeError, ValueError):
+            return 300
 
     def get_llm_settings(self) -> tuple[str, str]:
         return self.llm_url, self.llm_model

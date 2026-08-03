@@ -1,0 +1,38 @@
+allow_degraded_start: true
+assistant_name: J.E.R.R.Y
+barge_in_debounce_ms: 300
+barge_in_enabled: true
+camera_index: 0
+language: en
+llm_model: llama3.2
+llm_provider: openai
+llm_url: http://localhost:11434
+morning_brief_enabled: true
+mute: false
+news_rss_feeds:
+- https://news.google.com/rss/search?q={query}&hl=en-US&gl=US&ceid=US:en
+- https://feeds.bbci.co.uk/news/world/rss.xml
+- https://feeds.npr.org/1004/rss.xml
+news_sources:
+- gemini
+- newsapi
+- duckduckgo
+- brave
+- rss
+push_to_talk_key: F9
+read_news_aloud: true
+show_clock_sleep: true
+sleep_timeout: 120
+stt_engine: whisper
+stt_language: en
+stt_model: base
+theme: wireframe_lattice
+tts_engine: edgetts
+tts_speed: 1.0
+tts_voice: en-US-GuyNeural
+tts_volume: 1.0
+ui_color: '#00ff30'
+user_name: ''
+wake_sensitivity: 0.66
+wake_word: hey jerry
+wake_word_enabled: true

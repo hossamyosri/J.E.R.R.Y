@@ -1,0 +1,125 @@
+# config/intents.yaml
+#
+# Pre-LLM fast-path intent routing for Mark-L.
+#
+# The intent router (core/intent_router.py) matches user utterances against
+# the `patterns` below with plain regular expressions — compiled once at
+# startup, checked in declaration order, zero network/model cost.
+#
+# Two kinds of intents:
+#
+#   * Pure-text intents (greeting, time, date) — NO `action:` field.  A match
+#     is answered instantly with `response` and never reaches the LLM.
+#
+#   * Action-bearing intents (mute, volume_up, open_app, ...) — declare an
+#     `action:` id.  The router still supplies the FAST regex match, but the
+#     pipeline hands the result to a real executor: first an enabled skill
+#     (e.g. OpenAppSkill is the single owner of app-opening and calls
+#     actions.open_app itself), then main.py's action dispatcher.  `response`
+#     is ONLY a fallback for when no executor is wired — it is never used to
+#     fake a side effect.
+#
+# Add, tweak or disable fast-path commands here WITHOUT touching code:
+#
+#   name     - unique intent id (used in logs and routing stats).
+#   patterns - list of regexes, matched case-insensitively.  Prefer
+#              single-quoted YAML strings for patterns containing backslashes
+#              (\b \w \s ...) so YAML does not treat them as escapes.  Named
+#              capture groups (e.g. (?P<app>...)) are substituted into
+#              `response` as {app} AND exposed in SkillResult.data so the
+#              action dispatcher knows what the user asked for.
+#   response - static text, or a template using {named_group} / {builtin}.
+#              For action-bearing intents this is only the degraded fallback.
+#   builtin  - optional dynamic responder key: `time` or `date`.
+#   action   - optional machine-readable id placed in SkillResult.data
+#              (`data["has_action"] == True`) so the caller can trigger the
+#              real side effect: mute, unmute, volume_up, volume_down, sleep,
+#              stop_listening, open_app, close_app.
+#   enabled  - false to disable an intent without deleting it.
+#   saved_ms - optional per-intent estimate of LLM latency avoided (ms).
+#              Defaults to `default_saved_ms` below.
+
+default_saved_ms: 600
+
+intents:
+  - name: greeting
+    patterns:
+      - '^\s*(hello|hi|hey|yo)\b'
+    response: "Hello! How can I help you?"
+
+  - name: time
+    builtin: time
+    patterns:
+      - "what('| i)s the time"
+      - "what time is it"
+      - "tell me (?:the )?(?:current )?time"
+      - "the time now"
+    response: "The time is {time}."
+
+  - name: date
+    builtin: date
+    patterns:
+      - "what('| i)s (?:today|today's|the date)"
+      - "what day is (?:it|today)"
+    response: "Today is {date}."
+
+  - name: unmute
+    action: unmute
+    patterns:
+      - '\bunmute\b'
+      - '\b(?:turn )?(?:the )?mute off\b'
+    response: "Unmuted."
+
+  - name: mute
+    action: mute
+    patterns:
+      - '\b(?:mute|silence)(?: yourself| the mic(?:rophone)?)?\b'
+    response: "Okay, I am muted."
+
+  - name: volume_up
+    action: volume_up
+    patterns:
+      - '\b(?:turn )?(?:the )?(?:volume|sound) up\b'
+      - '\b(?:increase|raise|turn up) the (?:volume|sound)\b'
+    response: "Volume up."
+    saved_ms: 400
+
+  - name: volume_down
+    action: volume_down
+    patterns:
+      - '\b(?:turn )?(?:the )?(?:volume|sound) down\b'
+      - '\b(?:decrease|lower|turn down) the (?:volume|sound)\b'
+    response: "Volume down."
+    saved_ms: 400
+
+  - name: stop_listening
+    action: stop_listening
+    patterns:
+      - '\b(?:stop|end|halt|quit) (?:this )?conversation\b'
+      - '\bstop listening\b'
+    response: "Stopped listening."
+
+  - name: sleep
+    action: sleep
+    patterns:
+      - '\b(?:go )?(?:to )?sleep\b'
+    response: "Going to sleep."
+
+  - name: open_app
+    action: open_app
+    patterns:
+      - '\b(?:open|launch|start) (?:the )?(?P<app>[\w .&()-]+?)(?: please| now| for me)?\s*$'
+    response: "Opening {app}."
+    saved_ms: 1000
+    # NOTE: the actual app-launch logic lives ONLY in skills/open_app_skill.py
+    # (which wraps actions.open_app).  The router keeps this fast regex match
+    # purely as the latency gate; the pipeline hands off to the skill for
+    # execution, so "Opening {app}." is only a degraded fallback.
+
+  - name: close_app
+    action: close_app
+    patterns:
+      - '\b(?:close|exit|quit) (?:the )?(?P<app>[\w .&()-]+?)(?: please| now| for me)?\s*$'
+    response: "Closing {app}."
+    saved_ms: 1000
+    # Executed by main.py's action dispatcher (actions.computer_settings.close_app).

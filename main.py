@@ -90,9 +90,15 @@ from actions.background_monitor import (
 from memory.config_manager     import get_brief_enabled
 from core.config import AppConfig, BASE_DIR, API_KEYS_PATH
 from core.history import ConversationHistory
+from core.memory import MemoryManager
 from core.pipeline import State, Pipeline, state_to_view
 from core.log_setup import setup_logging
+from core.health_check import (
+    run_startup_diagnostics, print_startup_summary, critical_failures,
+    allow_degraded_start,
+)
 from core.providers import init_router
+from core.skills.registry import SkillRegistry
 
 logger = logging.getLogger(__name__)
 
@@ -609,38 +615,83 @@ TOOL_DECLARATIONS = [
 # --- Plugin system ---
 
 
+def _rms_int16(data: bytes) -> float:
+    """Normalized 0..1 RMS of int16 little-endian PCM *data* (16-bit samples).
+    Cheap enough to run in the audio callback / play loop at 15-20 Hz."""
+    n = len(data) // 2
+    if n == 0:
+        return 0.0
+    import array as _array
+    acc = 0.0
+    for v in _array.array("h", data):
+        s = v / 32768.0
+        acc += s * s
+    return (acc / n) ** 0.5
+
+
 def _playback_worker(
     q: queue.Queue,
     sample_rate: int,
     channels: int,
     blocksize: int,
+    stop_event: threading.Event,
+    stream_holder: dict,
 ) -> None:
     """Dedicated background thread: reads audio bytes from *q*, writes to stream.
-    Push ``None`` to signal shutdown."""
+    Push ``None`` to signal shutdown.
+
+    *stop_event* lets a barge-in/interrupt drop queued audio without playing
+    it.  *stream_holder* exposes the live stream object so an interrupt can
+    ``abort()`` the currently-blocked ``write()`` for an immediate stop; the
+    worker then restarts the stream so future audio plays normally.
+    """
     stream = sd.RawOutputStream(
         samplerate=sample_rate,
         channels=channels,
         dtype="int16",
         blocksize=blocksize,
     )
+    stream_holder["stream"] = stream
     stream.start()
     try:
         while True:
             data = q.get()
             if data is None:
                 break
-            stream.write(data)
+            if stop_event.is_set():
+                continue  # barge-in: drop the chunk without playing it
+            try:
+                stream.write(data)
+            except Exception:
+                # Stream was aborted by a barge-in — restart it so future
+                # audio can play again, then retry this chunk once.
+                try:
+                    stream.start()
+                except Exception:
+                    logger.exception("Failed to restart playback stream")
+                    continue
+                try:
+                    stream.write(data)
+                except Exception:
+                    logger.exception("Playback write failed after restart")
+                    continue
     except Exception:
         logger.exception("Playback worker error")
     finally:
-        stream.stop()
+        try:
+            stream.stop()
+        except Exception:
+            pass
         stream.close()
+        stream_holder["stream"] = None
 
 
 class JarvisLive:
 
-    def __init__(self, ui: JarvisUI):
+    def __init__(self, ui: JarvisUI, startup_health: list | None = None):
         self.ui             = ui
+        self.startup_health = list(startup_health or [])
+        self.startup_blocked = False
         self._asst_name     = get_assistant_name()
         self.session              = None
         self.audio_in_queue       = None
@@ -648,6 +699,10 @@ class JarvisLive:
         self._loop                = None
         self._is_speaking         = False
         self._speaking_lock       = threading.Lock()
+        self._play_stop           = threading.Event()   # set on interrupt, cleared when a new response starts
+        self._play_stream_holder: dict = {}             # raw playback stream, exposed for abort()
+        self._local_player        = None                # active local TTSPlayer (barge-in target)
+        self._barge_in            = None                # core.voice.barge_in.BargeInDetector (config-gated)
         self._phone_active        = False   # True while phone mic is streaming; pauses PC mic
         self._pending_vision       = None    # (img_bytes, mime_type, question, angle) to inject after tool response
         self._vision_cam_active    = False   # True if camera was opened for vision -> auto-close after response
@@ -656,6 +711,7 @@ class JarvisLive:
         self._vision_busy          = False   # True while a vision capture/inject cycle is in flight
         self._interrupted          = False   # True while draining audio after user interrupt
         self.ui.on_text_command   = self._on_text_command
+        self.ui.on_gesture_action = self._on_gesture_action
         self.ui.on_remote_clicked = self._make_remote_key
         self.ui.on_interrupt      = self.interrupt
         self._turn_done_event: asyncio.Event | None = None
@@ -675,9 +731,116 @@ class JarvisLive:
 
         # ── New modular sub-systems (step 1) ───────────────────────────────
         self.config = AppConfig.load()
+        # Share the SAME config object with the UI so the HUD settings panel
+        # edits the live instance (in-memory TTS/LLM picks it up instantly).
+        self.ui.attach_config(self.config)
         self.history = ConversationHistory(max_turns=50)
-        self.pipeline = Pipeline()
+        self.skills = SkillRegistry(config=self.config, history=self.history)
+        self.pipeline = Pipeline(
+            skills=self.skills,
+            history=self.history,
+            action_dispatcher=self._dispatch_intent_action,
+        )
+
+        # ── Local voice pipeline (wake word + push-to-talk) ─────────────────
+        # Optional: only active when wake_word_enabled is set in config.yaml.
+        # The wake-word listener runs continuously on its own thread at low
+        # CPU; the full STT engine (Whisper/Vosk) is loaded and run only AFTER
+        # a wake word (or the push-to-talk shortcut) triggers a listening turn.
+        self._local_stt_engine = None
+        self._local_stt_active = False
+        self._local_listen_lock = threading.Lock()
+        self._wake_listener = None
+        self._barge_in_subscribed = False   # pipeline bus subscribed only once
+        self._start_wake_word_listener()
+        self.ui.set_push_to_talk_key(
+            self.config.get_push_to_talk_key(), self._start_local_listen
+        )
+
+        # ── Barge-in (interrupt assistant mid-speech) ────────────────────────
+        # Runs a low-latency VAD on the mic while SPEAKING.  The VAD thread
+        # only emits on the pipeline EventBus; the handler runs on the asyncio
+        # loop via _drain_buses, exactly like the state-change observers.
+        self._setup_barge_in()
+
+        # Hot-reload wake word / barge-in / TTS / LLM when the HUD settings
+        # panel is applied.  The config bus is drained on the asyncio loop
+        # (see _drain_buses), so this runs on a single safe thread.
+        self.config.observe(self._on_runtime_config_changed)
+
+        # ── Two-layer memory system ─────────────────────────────────────────
+        # Reuses the existing conversation history as the short-term layer and
+        # adds a SQLite-backed long-term store.  Writes are lock-guarded and
+        # observer events are drained on the asyncio loop (see _drain_buses).
+        self.memory = MemoryManager(
+            db_path=BASE_DIR / "data" / "long_term_memory.db",
+            history=self.history,
+        )
+        self._last_user_input: str = ""          # latest user turn, used as recall query
+        self._memory_facts: list | None = None   # cached SQLite recall, refreshed on THINKING
+        self.pipeline.sm.observe(self._refresh_memory_on_thinking)
+        self._apply_startup_health()
         logger.info("JarvisLive initialised")
+
+    def _apply_startup_health(self) -> None:
+        """Surface startup diagnostic failures in the UI / state machine.
+
+        Non-critical failures log a warning and the assistant keeps running in
+        degraded mode.  Any critical failure transitions the StateMachine to
+        ERROR; by default that also blocks the main loop (``startup_blocked``)
+        so the user sees a clear error instead of a silent crash or hang.  If
+        ``allow_degraded_start`` is enabled (env var or config.yaml), the loop
+        still runs — the failed subsystems are visibly disabled and logged —
+        and the UI tells the user how to restore the strict behaviour.
+        """
+        if not self.startup_health:
+            return
+        degraded = allow_degraded_start(self.config)
+        for r in self.startup_health:
+            if r.passed:
+                continue
+            severity = "CRITICAL" if r.is_critical else "WARNING"
+            self.ui.write_log(f"{severity}: {r.name} — {r.message}")
+            logger.warning(
+                "Startup check failed: %s — %s", r.name, r.message,
+                context={"check": r.name, "passed": False, "critical": r.is_critical},
+            )
+        if not critical_failures(self.startup_health):
+            return
+        self.ui.set_state("ERROR")
+        self.pipeline.sm.transition(State.ERROR)
+        if degraded:
+            self.ui.write_log(
+                "SYS: DEGRADED MODE — critical subsystems unavailable; "
+                "the assistant will start anyway."
+            )
+            self.ui.write_log(
+                "SYS: To block startup on these failures again, unset "
+                "MARKL_ALLOW_DEGRADED_START or set allow_degraded_start: false "
+                "in config.yaml."
+            )
+            logger.warning(
+                "Starting in DEGRADED mode — critical subsystems unavailable.",
+                context={
+                    "failures": [r.name for r in critical_failures(self.startup_health)],
+                    "override": "MARKL_ALLOW_DEGRADED_START",
+                },
+            )
+            return
+        self.startup_blocked = True
+        self.ui.write_log("SYS: Critical startup failure — assistant paused.")
+        self.ui.write_log(
+            "SYS: To start anyway with these subsystems disabled, set "
+            "MARKL_ALLOW_DEGRADED_START=1 (or allow_degraded_start: true in "
+            "config.yaml)."
+        )
+        logger.critical(
+            "Critical startup failure — entering ERROR state.",
+            context={
+                "critical": True,
+                "override_hint": "MARKL_ALLOW_DEGRADED_START=1 or allow_degraded_start: true",
+            },
+        )
 
     def _make_remote_key(self):
         """Called from Qt main thread when user presses Remote Control."""
@@ -692,6 +855,15 @@ class JarvisLive:
         manual = self._dashboard.get_manual_url()
         return url, key, f"{url}/auto-login?key={key}", manual
 
+    def _refresh_memory_on_thinking(self, old: State, new: State) -> None:
+        """On each THINKING transition, precompute the long-term facts relevant
+        to the last user utterance, for later prompt injection.  Runs on the
+        asyncio loop via the sm bus drain."""
+        if new is State.THINKING:
+            self._memory_facts = self.memory.recall(
+                query=self._last_user_input or "", limit=5,
+            )
+
     def _on_text_command(self, text: str):
         if not self._loop or not self.session:
             return
@@ -703,21 +875,177 @@ class JarvisLive:
             self._loop
         )
 
+    def _on_gesture_action(self, action_id: str, data: dict) -> str:
+        """Dispatch a recognized gesture to an assistant action.
+
+        Runs on the gesture worker thread (see ui.py `_on_gesture`).  The
+        StateMachine transitions are lock-guarded and thread-safe; UI
+        mutations (mute, HUD view cycle) go through thread-safe shims that
+        queue onto the Qt main thread.  Returns a short note for the HUD
+        flash / log, or "" when the action was not handled.
+        """
+        from core.vision.gesture_actions import dispatch_action
+        return dispatch_action(
+            action_id,
+            {
+                "sm":          self.pipeline.sm,
+                "toggle_mute": self.ui.toggle_mute,
+                "muted":       lambda: self.ui.muted,
+                "cycle_view":  self.ui.cycle_hud_view,
+                "open_settings": self.ui.open_hud_settings,
+                "log":         self.ui.write_log,
+            },
+            data,
+        )
+
+    def _dispatch_intent_action(self, action_id: str, data: dict) -> str:
+        """Execute an intent-router action id against the real handlers.
+
+        Runs on the local voice / text worker thread, so it only touches
+        thread-safe APIs: UI signal shims (``ui.toggle_mute``), lock-guarded
+        StateMachine transitions, and OS-level actions.  Returns the spoken
+        confirmation, or ``""`` when the action is not handled here (e.g.
+        ``open_app`` is owned by ``OpenAppSkill`` and never reaches us).
+        """
+        try:
+            if action_id == "mute":
+                if not self.ui.muted:
+                    self.ui.toggle_mute()
+                return "Okay, I am muted."
+            if action_id == "unmute":
+                if self.ui.muted:
+                    self.ui.toggle_mute()
+                return "Unmuted."
+            if action_id == "volume_up":
+                from actions.computer_settings import volume_up as _vol_up
+                _vol_up()
+                return "Volume up."
+            if action_id == "volume_down":
+                from actions.computer_settings import volume_down as _vol_down
+                _vol_down()
+                return "Volume down."
+            if action_id == "sleep":
+                if self.pipeline.sm.can_transition(State.SLEEP):
+                    self.pipeline.sm.transition(State.SLEEP)
+                    self.ui.set_state("SLEEPING")
+                return "Going to sleep."
+            if action_id == "stop_listening":
+                self._request_shutdown()
+                return "Stopped listening."
+            if action_id == "close_app":
+                from actions.computer_settings import close_app as _close_app
+                _close_app()
+                app_name = str((data or {}).get("app") or "").strip()
+                return f"Closing {app_name}." if app_name else "Closing app."
+        except Exception:
+            logger.exception("Intent action %r failed", action_id)
+            return ""
+        return ""
+
+    def _request_shutdown(self) -> None:
+        """Request full shutdown from any thread.
+
+        Mirrors the ``shutdown_jarvis`` tool (exit event + hard-exit watchdog)
+        but is safe to call from the local voice / intent worker threads.  The
+        session summary is persisted synchronously BEFORE the exit event is
+        set — scheduling it onto the asyncio loop first would hit
+        ``_save_session_summary``'s ``_exit_event`` guard (which exists to keep
+        the reconnect path from double-saving) and silently drop the summary.
+        """
+        if self._exit_event.is_set():
+            return
+        self.ui.write_log("SYS: Shutdown requested.")
+        self._persist_session_summary()
+        self._exit_event.set()
+        if not self._shutdown_watchdog_active:
+            logger.error("Shutdown: watchdog not active -- forcing exit.")
+            self._force_exit()
+        else:
+            _timer = threading.Timer(SHUTDOWN_HARD_TIMEOUT, self._force_exit)
+            _timer.daemon = True
+            _timer.start()
+
     def set_speaking(self, value: bool):
         with self._speaking_lock:
             self._is_speaking = value
         if value:
+            self._play_stop.clear()  # allow a new response to play after any interrupt
             self.ui.set_state("SPEAKING")
             self.pipeline.sm.transition(State.SPEAKING)
-        elif not self.ui.muted:
-            self.ui.set_state("LISTENING")
-            self.pipeline.sm.transition(State.LISTENING)
+            if self._barge_in is not None:
+                self._barge_in.set_enabled(True)
+        else:
+            if self._barge_in is not None:
+                self._barge_in.set_enabled(False)
+            if not self.ui.muted:
+                self.ui.set_state("LISTENING")
+                self.pipeline.sm.transition(State.LISTENING)
 
-    def interrupt(self) -> None:
-        """Stop JARVIS mid-speech: drain queued audio and open mic immediately."""
+    def interrupt(self, reason: str = "ui") -> None:
+        """Stop JARVIS mid-speech: stop playback, drain queued audio, open mic.
+
+        *reason* is one of ``"ui"`` (interrupt button) or ``"barge-in"``.
+        """
         self._interrupted = True
+
+        # 1. Drop audio still queued for the raw playback worker.
+        self._play_stop.set()
+        pq = getattr(self, "_play_queue", None)
+        if pq is not None:
+            drained = 0
+            while True:
+                try:
+                    pq.get_nowait()
+                    drained += 1
+                except Exception:
+                    break
+            if drained:
+                logger.info("Interrupt(%s): %d playback chunks discarded", reason, drained)
+
+        # 2. Abort the currently-blocked stream.write() for an immediate stop.
+        stream = self._play_stream_holder.get("stream")
+        if stream is not None:
+            try:
+                stream.abort()
+            except Exception:
+                pass
+
+        # 3. Drop audio still queued for the model output.  This touches
+        #    asyncio primitives (audio_in_queue, _turn_done_event) which are
+        #    NOT thread-safe.  The UI interrupt button calls us on the Qt GUI
+        #    thread, so hop onto the asyncio loop when we are not already on
+        #    it (barge-in is drained on the loop, so it runs inline).
+        loop = self._loop
+        if loop is not None and loop.is_running():
+            try:
+                on_loop = asyncio.get_running_loop() is loop
+            except RuntimeError:
+                on_loop = False
+            if on_loop:
+                self._drain_interrupt_async()
+            else:
+                loop.call_soon_threadsafe(self._drain_interrupt_async)
+
+        # 4. Local TTS (wake-word / push-to-talk path) must stop too.
+        player = self._local_player
+        if player is not None:
+            try:
+                player.stop()
+            except Exception:
+                pass
+
+        self.set_speaking(False)
+        self.ui.write_log(f"SYS: Interrupted ({reason}) -- listening...")
+
+    def _drain_interrupt_async(self) -> None:
+        """Drop queued model audio and reset the turn-done flag.
+
+        Runs on the asyncio loop — inline when ``interrupt()`` is called from
+        the loop, via ``call_soon_threadsafe`` when called from the Qt GUI
+        thread — because it touches non-thread-safe asyncio primitives.
+        """
         q = self.audio_in_queue
-        if q:
+        if q is not None:
             drained = 0
             while True:
                 try:
@@ -726,11 +1054,83 @@ class JarvisLive:
                 except Exception:
                     break
             if drained:
-                logger.info("Interrupted - %d audio chunks discarded", drained)
-        self.set_speaking(False)
+                logger.info("Interrupt: %d model audio chunks discarded", drained)
         if self._turn_done_event:
             self._turn_done_event.clear()
-        self.ui.write_log("SYS: Interrupted -- listening...")
+
+    def _setup_barge_in(self):
+        """Build + start the VAD barge-in detector (config-gated)."""
+        if not self.config.is_barge_in_enabled():
+            self.ui.write_log("SYS: Barge-in disabled (config).")
+            return
+        try:
+            from core.voice.barge_in import BargeInDetector
+        except Exception as e:
+            self.ui.write_log(f"SYS: Barge-in unavailable: {e}")
+            return
+        self._barge_in = BargeInDetector(
+            callback=self._on_barge_in_detected,
+            debounce_ms=self.config.get_barge_in_debounce(),
+        )
+        # Handler runs on the asyncio loop via _drain_buses (main-thread-safe).
+        # Subscribe only once — _setup_barge_in is called again on config reloads.
+        if not self._barge_in_subscribed:
+            self.pipeline.bus.subscribe("barge:in", lambda _: self._handle_barge_in())
+            self._barge_in_subscribed = True
+        self._barge_in.start()
+        self.ui.write_log(
+            f"SYS: Barge-in active (VAD, {self.config.get_barge_in_debounce()} ms debounce)."
+        )
+
+    def _on_barge_in_detected(self):
+        """Called from the VAD thread — hop onto the asyncio loop through the
+        pipeline EventBus instead of touching state from the wrong thread."""
+        self.pipeline.bus.emit("barge:in", None)
+
+    def _handle_barge_in(self):
+        """Runs on the asyncio loop (pipeline bus drain)."""
+        if self.pipeline.sm.state is not State.SPEAKING:
+            logger.info(
+                "Barge-in ignored (state=%s).", self.pipeline.sm.state.value
+            )
+            return
+        logger.info("Barge-in detected -- interrupting.")
+        self.interrupt(reason="barge-in")
+
+    # ── Hot reload from the HUD settings panel ─────────────────────────────
+
+    def _on_runtime_config_changed(self, _cfg=None):
+        """Runs on the asyncio loop (config bus is drained in _drain_buses).
+
+        Re-arms the always-on voice listeners so wake-word / barge-in edits
+        apply live.  TTS and LLM settings are read on demand at call time and
+        need no re-arming."""
+        try:
+            self._restart_wake_listener()
+        except Exception as e:
+            logger.warning("Wake listener reload failed: %s", e)
+        try:
+            self._restart_barge_in()
+        except Exception as e:
+            logger.warning("Barge-in reload failed: %s", e)
+
+    def _restart_wake_listener(self):
+        if self._wake_listener is not None:
+            try:
+                self._wake_listener.stop()
+            except Exception:
+                pass
+            self._wake_listener = None
+        self._start_wake_word_listener()
+
+    def _restart_barge_in(self):
+        if self._barge_in is not None:
+            try:
+                self._barge_in.stop()
+            except Exception:
+                pass
+            self._barge_in = None
+        self._setup_barge_in()
 
     def speak(self, text: str):
         if not self._loop or not self.session:
@@ -747,6 +1147,168 @@ class JarvisLive:
         short = str(error)[:120]
         self.ui.write_log(f"ERR: {tool_name} -- {short}")
         self.speak(f"Sir, {tool_name} encountered an error. {short}")
+
+    # ── Local wake word + push-to-talk ──────────────────────────────────────
+
+    def _start_wake_word_listener(self):
+        """Start the always-on wake word thread (config-gated)."""
+        if not self.config.is_wake_word_enabled():
+            return
+        try:
+            from core.voice.wake_word import WakeWordListener
+        except Exception as e:
+            self.ui.write_log(f"SYS: Wake word unavailable: {e}")
+            return
+        listener = WakeWordListener(
+            callback=self._on_wake_word_detected,
+            wake_word=self.config.get_wake_word(),
+            sensitivity=self.config.get_wake_sensitivity(),
+        )
+        if not listener.available:
+            self.ui.write_log(
+                f"SYS: Wake word disabled — {listener.unavailable_reason}"
+            )
+            return
+        self._wake_listener = listener
+        listener.start()
+        self.ui.write_log(
+            f"SYS: Wake word active — say '{listener.wake_word}'. "
+            f"Push-to-talk: {self.config.get_push_to_talk_key()}."
+        )
+
+    def _on_wake_word_detected(self):
+        """Called from the wake-word thread.  Listener keeps running even when
+        MUTED, but no state transition happens while muted."""
+        if self.ui.muted:
+            logger.info("Wake word heard while MUTED — ignoring.")
+            return
+        if self._local_stt_active:
+            return
+        st = self.pipeline.sm.state
+        if st in (State.THINKING, State.SPEAKING, State.READING_NEWS, State.ERROR):
+            logger.info("Wake word heard while busy (%s) — ignoring.", st.value)
+            return
+        self.ui.write_log("SYS: Wake word heard.")
+        self._start_local_listen()
+
+    def _start_local_listen(self):
+        """Push-to-talk fallback and wake-word entry point: SLEEP → LISTENING,
+        then run a one-shot local STT capture on a worker thread."""
+        if self.ui.muted:
+            self.ui.write_log("SYS: Microphone muted — cannot listen.")
+            return
+        with self._speaking_lock:
+            speaking = self._is_speaking
+        if speaking:
+            self.ui.write_log("SYS: Busy speaking — cannot listen now.")
+            return
+        with self._local_listen_lock:
+            if self._local_stt_active:
+                return
+            self._local_stt_active = True
+        self.ui.set_state("LISTENING")
+        self.pipeline.sm.transition(State.LISTENING)
+        threading.Thread(target=self._local_listen_worker, daemon=True).start()
+
+    def _local_listen_worker(self):
+        from core.voice.stt_listener import STTListener
+        try:
+            engine = self._get_local_stt_engine()
+        except Exception as e:
+            self.ui.write_log(f"ERR: Local STT unavailable — {e}")
+            self._finish_local_turn()
+            return
+        listener = STTListener(engine=engine)
+        listener.listen(
+            on_result=self._handle_local_transcript,
+            on_error=lambda err: self.ui.write_log(f"ERR: {err}"),
+        )
+        self._finish_local_turn()
+
+    def _finish_local_turn(self):
+        # Wake-word mode: after a turn, go back to SLEEP so the mic is not
+        # transcribing continuously.
+        with self._local_listen_lock:
+            self._local_stt_active = False
+        st = self.pipeline.sm.state
+        if st is State.LISTENING and self.pipeline.sm.can_transition(State.SLEEP):
+            if self._interrupted:
+                # A barge-in happened while the spoken reply was playing —
+                # keep listening so the user's interruption is captured
+                # instead of dropping straight back to SLEEP.
+                self._interrupted = False
+                logger.info("Local barge-in: staying in LISTENING to capture interruption.")
+                with self._local_listen_lock:
+                    self._local_stt_active = True
+                threading.Thread(target=self._local_listen_worker, daemon=True).start()
+            else:
+                self.pipeline.sm.transition(State.SLEEP)
+                self.ui.set_state("SLEEPING")
+
+    def _handle_local_transcript(self, text: str):
+        text = (text or "").strip()
+        if not text:
+            self.ui.write_log("SYS: Nothing heard.")
+            return
+        self.ui.write_log(f"You: {text}")
+        self.history.add_user(text)
+        self._last_user_input = text
+        try:
+            reply = self.pipeline.process_input(text)
+        except Exception as e:
+            logger.exception("Local voice pipeline error")
+            self.ui.write_log(f"ERR: {e}")
+            return
+        if reply and not self.ui.muted:
+            self._speak_local(reply)
+
+    def _speak_local(self, text: str):
+        from core.tts import create_tts_player
+        player = create_tts_player({
+            "tts_engine": self.config.tts_engine,
+            "tts_voice": self.config.tts_voice,
+            "tts_speed": self.config.tts_speed,
+        })
+        self.ui.write_log(f"{self._asst_name}: {text}")
+        if self.pipeline.sm.can_transition(State.SPEAKING):
+            self.pipeline.sm.transition(State.SPEAKING)
+        self.ui.set_state("SPEAKING")
+        if self._barge_in is not None:
+            self._barge_in.set_enabled(True)
+        self._local_player = player
+        try:
+            player.speak(text)
+        except Exception as e:
+            logger.error("Local TTS failed: %s", e)
+            self.ui.write_log(f"ERR: TTS failed — {e}")
+        finally:
+            if self._local_player is player:
+                self._local_player = None
+            if self._barge_in is not None:
+                self._barge_in.set_enabled(False)
+
+    def _get_local_stt_engine(self):
+        """Lazily build the local STT engine (Whisper/Vosk) — loaded only
+        after a wake word triggers, never at startup."""
+        if self._local_stt_engine is not None:
+            return self._local_stt_engine
+        engine_name = (self.config.stt_engine or "whisper").lower()
+        try:
+            if engine_name == "vosk":
+                from core.stt import VoskSTT
+                self._local_stt_engine = VoskSTT(language=self.config.stt_language)
+            else:
+                from core.stt import WhisperSTT
+                self._local_stt_engine = WhisperSTT(
+                    model_name=self.config.stt_model,
+                    language=self.config.stt_language,
+                )
+        except ImportError as e:
+            raise RuntimeError(
+                f"Local STT engine '{engine_name}' is not installed — "
+                "run: pip install -r requirements-voice.txt"
+            ) from e
+        return self._local_stt_engine
 
     def _build_config(self) -> types.LiveConnectConfig:
         from datetime import datetime
@@ -781,6 +1343,17 @@ class JarvisLive:
         parts = [time_ctx, identity_ctx]
         if mem_str:
             parts.append(mem_str)
+        # SQLite-only facts not already covered by the legacy block above.
+        # Appended only when they add something the JSON shape cannot express
+        # (e.g. routines), so the same fact never appears in both blocks.
+        facts = self._memory_facts
+        if facts is None:
+            facts = self.memory.recall(
+                query=self._last_user_input or "", limit=5,
+            )
+        mem_extra = self.memory.extras_for_prompt(facts, mem_str)
+        if mem_extra:
+            parts.append(mem_extra)
         parts.append(sys_prompt)
 
         return types.LiveConnectConfig(
@@ -814,6 +1387,9 @@ class JarvisLive:
             if key and value:
                 update_memory({category: {key: {"value": value}}})
                 logger.info("Memory saved: %s/%s = %s", category, key, value)
+                # Mirror into the SQLite store (deduped via CATEGORY_ALIASES)
+                # so recall/heuristics share the fact without a second row.
+                self.memory.remember(f"{key}: {value}", category)
             if not self.ui.muted:
                 self.ui.set_state("LISTENING")
                 self.pipeline.sm.transition(State.LISTENING)
@@ -966,21 +1542,8 @@ class JarvisLive:
                     result = "Specify action (add/remove/list) and a topic."
 
             elif name == "shutdown_jarvis":
-                self.ui.write_log("SYS: Shutdown requested.")
-                self._exit_event.set()
-                asyncio.create_task(self._save_session_summary())
-                # Guarantee termination: the watchdog task must be scheduled to
-                # cancel the session TaskGroup. Arm a hard-exit fallback so the
-                # app can never hang in a "said goodbye but still running" state.
-                if not self._shutdown_watchdog_active:
-                    logger.error("shutdown_jarvis: watchdog not active -- forcing exit.")
-                    self._force_exit()
-                    result = "Shutting down now."
-                else:
-                    _timer = threading.Timer(SHUTDOWN_HARD_TIMEOUT, self._force_exit)
-                    _timer.daemon = True
-                    _timer.start()
-                    result = "Shutting down now -- goodbye."
+                self._request_shutdown()
+                result = "Shutting down now -- goodbye."
 
             else:
                 result = f"Unknown tool: {name}"
@@ -1013,8 +1576,16 @@ class JarvisLive:
         def callback(indata, frames, time_info, status):
             with self._speaking_lock:
                 jarvis_speaking = self._is_speaking
-            if not jarvis_speaking and not self.ui.muted and not self._phone_active:
+            # While a local wake-word/PTT capture is running, don't also feed
+            # the same audio to the Gemini session (avoids double-processing).
+            if (
+                not jarvis_speaking
+                and not self.ui.muted
+                and not self._phone_active
+                and not self._local_stt_active
+            ):
                 data = indata.tobytes()
+                self.ui.push_amplitude(_rms_int16(data))
                 loop.call_soon_threadsafe(
                     self.out_queue.put_nowait,
                     {"data": data, "mime_type": "audio/pcm"}
@@ -1090,6 +1661,10 @@ class JarvisLive:
                                 self.ui.write_log(f"You: {full_in}")
                                 self._session_log.append(f"User: {full_in}")
                                 self.history.add_user(full_in)
+                                # Lightweight heuristic (no LLM call): store
+                                # anything that looks like a durable fact.
+                                self._last_user_input = full_in
+                                self.memory.process_turn(full_in)
                                 if self._dashboard:
                                     asyncio.create_task(self._dashboard.broadcast({
                                         "type": "log", "speaker": "user",
@@ -1156,7 +1731,8 @@ class JarvisLive:
         self._play_queue: queue.Queue = queue.Queue()
         self._play_thread = threading.Thread(
             target=_playback_worker,
-            args=(self._play_queue, RECEIVE_SAMPLE_RATE, CHANNELS, CHUNK_SIZE),
+            args=(self._play_queue, RECEIVE_SAMPLE_RATE, CHANNELS, CHUNK_SIZE,
+                  self._play_stop, self._play_stream_holder),
             daemon=True,
         )
         self._play_thread.start()
@@ -1180,10 +1756,14 @@ class JarvisLive:
 
                 self.set_speaking(True)
 
+                self.ui.push_amplitude(_rms_int16(chunk))
+
                 batch = bytearray(chunk)
                 while len(batch) < 9600:
                     try:
-                        batch.extend(self.audio_in_queue.get_nowait())
+                        extra = self.audio_in_queue.get_nowait()
+                        batch.extend(extra)
+                        self.ui.push_amplitude(_rms_int16(extra))
                     except asyncio.QueueEmpty:
                         break
 
@@ -1241,17 +1821,24 @@ class JarvisLive:
         )
         self.ui.write_log("SYS: Briefing (greeting + topic ask) sent.")
 
-    async def _save_session_summary(self) -> None:
-        if self._exit_event.is_set():
-            return
+    def _persist_session_summary(self) -> None:
+        """Synchronously write the accumulated session summary (thread-safe).
+
+        Shared by the reconnect teardown (``_save_session_summary``) and the
+        shutdown path (``_request_shutdown``).
+        """
         log = self._session_log
         if len(log) < 3:
             return
         self._session_log = []
-
         convo = "\n".join(log[-40:])
         if convo:
             save_session_summary(convo[:500], "en")
+
+    async def _save_session_summary(self) -> None:
+        if self._exit_event.is_set():
+            return
+        self._persist_session_summary()
 
     def _force_exit(self) -> None:
         """Last-resort hard shutdown: os._exit(0) from this daemon timer thread.
@@ -1413,12 +2000,47 @@ class JarvisLive:
                 logger.error("Dashboard command error: %s", e)
                 await asyncio.sleep(0.5)
 
+    async def _await_reconnect_delay(
+        self, delay: float, last_error: str | None = None
+    ) -> bool:
+        """Wait the reconnect backoff, aborting early once shutdown is requested.
+
+        Returns ``True`` when another connection attempt is still wanted, or
+        ``False`` when a shutdown was requested either before the wait or while
+        sleeping — the caller must break out of the reconnect loop then.
+
+        A dropped Gemini Live session is not always our fault: transient
+        server-side errors (e.g. ``google.genai.errors.APIError`` code 1011,
+        "Internal error encountered.") arrive mid-conversation and are
+        recovered by the caller's existing retry loop.  We only log enough
+        context here (the previous error code/reason when available) to
+        correlate such occurrences in the logs later.
+        """
+        if self._exit_event.is_set():
+            logger.info("Shutdown requested -- skipping reconnect.")
+            return False
+        if last_error:
+            logger.info(
+                "Reconnecting in %ds... (previous session error: %s)",
+                delay, last_error,
+            )
+        else:
+            logger.info("Reconnecting in %ds...", delay)
+        await asyncio.sleep(delay)
+        # Shutdown may have been requested while we were waiting — do not
+        # start a new connection attempt now.
+        if self._exit_event.is_set():
+            logger.info("Shutdown requested during reconnect wait -- exiting.")
+            return False
+        return True
+
     async def run(self):
         self._loop = asyncio.get_event_loop()
         self.pipeline.start()
         self.pipeline.sm.transition(State.LISTENING)
 
         self._orphan_tasks: list[asyncio.Task] = []
+        last_error: str | None = None   # context for the reconnect log (Issue 3)
         try:
             from dashboard.server import DashboardServer
             self._dashboard = DashboardServer()
@@ -1485,6 +2107,8 @@ class JarvisLive:
                                     self.pipeline.sm.bus.drain()
                                     self.pipeline.bus.drain()
                                     self.history.bus.drain()
+                                    self.memory.bus.drain()
+                                    self.config.bus.drain()
                                     await asyncio.sleep(0.05)
                             _group_tasks.append(tg.create_task(_drain_buses()))
 
@@ -1539,6 +2163,7 @@ class JarvisLive:
                     if self._exit_event.is_set():
                         break
                     err_str = str(e)
+                    last_error = f"{type(e).__name__}: {err_str}"
                     logger.error("Error (%s): %s", type(e).__name__, e)
                     traceback.print_exc()
                     self.pipeline.sm.transition(State.ERROR)
@@ -1580,10 +2205,18 @@ class JarvisLive:
                     await self._dashboard.broadcast({"type": "status", "state": "sleeping"})
 
                 delay = getattr(self, "_conn_backoff", 3)
-                logger.info("Reconnecting in %ds...", delay)
-                await asyncio.sleep(delay)
+                # Issue 1: never schedule another reconnect once a shutdown has
+                # been requested.  The helper also bails out when shutdown
+                # arrives while we are sleeping the backoff, so no new connect
+                # attempt is ever started after a shutdown request.
+                if not await self._await_reconnect_delay(delay, last_error):
+                    break
         finally:
+            if self._barge_in is not None:
+                self._barge_in.stop()
             self.set_speaking(False)
+            if self._wake_listener is not None:
+                self._wake_listener.stop()
             self.pipeline.stop()
             for t in self._orphan_tasks:
                 t.cancel()
@@ -1592,13 +2225,24 @@ class JarvisLive:
 def main():
     setup_logging()
     logger.info("Starting JARVIS...")
+
+    # ── Startup self-diagnostic (before the main loop starts) ──────────────
+    startup_health = run_startup_diagnostics()
+    print_startup_summary(
+        startup_health, allow_degraded=allow_degraded_start(),
+    )
+
     ui = JarvisUI("face.png")
 
     _exit_signal = threading.Event()
 
     def runner():
         ui.wait_for_api_key()
-        jarvis = JarvisLive(ui)
+        jarvis = JarvisLive(ui, startup_health=startup_health)
+        if jarvis.startup_blocked:
+            logger.error("Critical startup failure — main loop not started.")
+            _exit_signal.wait()
+            return
         try:
             asyncio.run(jarvis.run())
         except (KeyboardInterrupt, SystemExit):

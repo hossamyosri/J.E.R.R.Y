@@ -227,8 +227,20 @@ class ProviderConfig:
     def get_default_provider(self) -> str:
         return self._data.get("default_provider", "gemini")
 
+    def set_default_provider(self, name: str):
+        if name not in self._data.get("providers", {}):
+            raise ValueError(f"Unknown provider: {name}")
+        self._data["default_provider"] = name
+        self.save()
+
     def get_fallback_provider(self) -> str:
         return self._data.get("fallback_provider", "gemini")
+
+    def set_fallback_provider(self, name: str | None):
+        if name is not None and name not in self._data.get("providers", {}):
+            raise ValueError(f"Unknown provider: {name}")
+        self._data["fallback_provider"] = name or "gemini"
+        self.save()
 
     def update_provider(self, name: str, updates: dict):
         with self._lock:
@@ -238,7 +250,7 @@ class ProviderConfig:
                     v = _obfuscate(v)
                 if v is not None:
                     prov[k] = v
-            self.save()
+        self.save()
 
     def reset_provider(self, name: str):
         with self._lock:

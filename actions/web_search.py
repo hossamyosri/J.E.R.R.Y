@@ -14,6 +14,21 @@ Backends (tried in order for each mode):
      registry feeds the LLM completion router; search providers here share only
      the same key storage (``config/api_keys.json``) and the ``status_store``.
 
+News mode chain (ordered by ``news_sources`` in config.yaml, default
+``gemini → newsapi → duckduckgo → brave → rss``):
+  * ``gemini``     — Google-grounded search (the "Google Custom Search" leg).
+  * ``newsapi``    — NewsAPI.org ``/v2/everything`` (free tier, key required).
+  * ``duckduckgo`` — ``ddgs`` news endpoint (no key).
+  * ``brave``      — Brave Search API (key required).
+  * ``rss``        — feedparser over 2-3 general RSS feeds (no key, last resort).
+
+Failures are classified before falling through: quota/rate-limit (HTTP 429 or a
+quota error body) is logged as such and fails fast (no retry, straight to the
+next source); genuinely empty results log as empty; network/5xx errors are
+retried with exponential backoff (3 attempts, base 1 s, doubling) and only then
+fall through. If every source fails, the user gets an explicit
+"News sources are unavailable right now" message instead of silent empty text.
+
 All ``print()`` replaced with structured ``logging``. Every zero-result or error
 path logs the real HTTP status code and a short raw-body excerpt so failures are
 diagnosable from the log alone. Every public search call updates ``news_status``
@@ -52,7 +67,7 @@ class FetchStatus:
     """Last news-fetch state — thread-safe, the dashboard polls this."""
     success: bool = False
     timestamp: str = ""         # ISO-8601 of last attempt
-    source: str = ""            # "gemini" | "duckduckgo" | "brave" | ""
+    source: str = ""            # "gemini" | "newsapi" | "duckduckgo" | "brave" | "rss" | ""
     error: str = ""             # human-readable error if failed
     story_count: int = 0
     headlines: list[str] = field(default_factory=list)
@@ -93,6 +108,106 @@ def _get_base_dir() -> Path:
 
 BASE_DIR = _get_base_dir()
 API_CONFIG_PATH = BASE_DIR / "config" / "api_keys.json"
+
+# News chain defaults — mirrored here so web_search works even when config.yaml
+# is absent; config.yaml ``news_sources`` / ``news_rss_feeds`` override these.
+DEFAULT_NEWS_SOURCES = ["gemini", "newsapi", "duckduckgo", "brave", "rss"]
+DEFAULT_NEWS_RSS_FEEDS = [
+    "https://news.google.com/rss/search?q={query}&hl=en-US&gl=US&ceid=US:en",
+    "https://feeds.bbci.co.uk/news/world/rss.xml",
+    "https://feeds.npr.org/1004/rss.xml",
+]
+
+
+# ── News failure classification ────────────────────────────────────────────
+#
+# The news chain must never collapse a real failure into a silent "no results".
+# Every source failure is classified before it falls through to the next source:
+#   * ``NewsQuotaExhausted`` / ``NewsRateLimited`` — HTTP 429 or a quota error
+#     body. Fails FAST (no retry) and falls through immediately; the quota is
+#     remembered so later calls skip that source.
+#   * ``NewsEmpty`` — a genuine 200 with zero items. Not transient; no retry.
+#   * ``NewsNetworkError`` — transport timeouts / connection errors / 5xx.
+#     Transient; retried with exponential backoff before falling through.
+# Each category is logged with a distinct, greppable message.
+
+class NewsSourceError(Exception):
+    """Base class for classified news-source failures."""
+    category = "unknown"
+
+    def __init__(self, message: str, status: int | None = None, body: str = ""):
+        super().__init__(message)
+        self.status = status
+        self.body = body
+        self.excerpt = (body or "").strip().replace("\n", " ")[:200]
+
+
+class NewsQuotaExhausted(NewsSourceError):
+    category = "quota"
+
+
+class NewsRateLimited(NewsSourceError):
+    category = "rate_limit"
+
+
+class NewsNetworkError(NewsSourceError):
+    category = "network"
+
+
+class NewsEmpty(NewsSourceError):
+    category = "empty"
+
+
+_QUOTA_INDICATORS = (
+    "quota", "resource_exhausted", "rate limit", "rate_limit",
+    "daily limit", "requests exceeded", "limit exceeded", "too many requests",
+)
+
+
+def _looks_like_quota(body: str) -> bool:
+    """Heuristic: does the response body mention quota / rate-limit exhaustion?"""
+    lowered = (body or "").lower()
+    return any(tok in lowered for tok in _QUOTA_INDICATORS)
+
+
+def _classify_http_failure(
+    status: int | None, body: str = "", exc: BaseException | None = None,
+) -> NewsSourceError:
+    """Turn an HTTP outcome into the right ``NewsSourceError`` category.
+
+    Precedence: transport exception → 429 → 5xx → quota-shaped body → generic.
+    """
+    if exc is not None and isinstance(exc, requests.exceptions.RequestException):
+        return NewsNetworkError(
+            f"{type(exc).__name__}: {exc}", status=status, body=body,
+        )
+    if status == 429:
+        return NewsQuotaExhausted(
+            f"HTTP 429 (quota / rate limit)", status=status, body=body,
+        )
+    if status is not None and status >= 500:
+        return NewsNetworkError(
+            f"HTTP {status} (server-side, transient)", status=status, body=body,
+        )
+    if _looks_like_quota(body):
+        return NewsQuotaExhausted(
+            "quota-shaped error body", status=status, body=body,
+        )
+    return NewsSourceError(
+        f"HTTP {status}", status=status, body=body,
+    )
+
+
+def _is_unretryable(exc: BaseException) -> bool:
+    """True for failures that must NOT be retried (fail fast → fall through).
+
+    Covers Gemini's RESOURCE_EXHAUSTED surface plus the classified news errors
+    that are permanent until external state changes (quota, rate limit) or are
+    not transient (a genuine empty result).
+    """
+    if isinstance(exc, (NewsQuotaExhausted, NewsRateLimited, NewsEmpty)):
+        return True
+    return _is_quota_exhausted(exc)
 
 
 # ── Retry helper ──────────────────────────────────────────────────────────
@@ -146,13 +261,17 @@ def _retry(
     base_delay: float = 1.0,
     backoff: float = 2.0,
     label: str = "request",
+    on_abort: callable | None = None,
 ) -> Any:
     """Exponential-backoff retry wrapper.
 
-    Retries only transient failures (timeouts, 5xx, generic errors). A Gemini
-    quota-exhausted error (429 / RESOURCE_EXHAUSTED) aborts immediately so the
-    caller can fall through to the next search provider instead of sleeping
-    and burning three attempts on a condition that won't clear for minutes.
+    Retries only transient failures (timeouts, 5xx, generic errors). A quota /
+    rate-limit / empty failure (see ``_is_unretryable``) aborts immediately so
+    the caller can fall through to the next news source instead of sleeping and
+    burning attempts on a condition that won't clear for minutes. ``on_abort``,
+    when given, is invoked with the aborting exception (used to log the failure
+    category distinctly and/or mark the source's quota); the default preserves
+    the legacy Gemini quota-marking behaviour.
     """
     last_exc = None
     for attempt in range(1, max_attempts + 1):
@@ -160,9 +279,14 @@ def _retry(
             return fn()
         except Exception as exc:
             last_exc = exc
-            if _is_quota_exhausted(exc):
-                logger.warning("Gemini quota exhausted, skipping to fallback")
-                _mark_gemini_quota(exc)
+            if _is_unretryable(exc):
+                if on_abort is not None:
+                    on_abort(exc)
+                else:
+                    logger.warning(
+                        "Non-transient failure (%s) — skipping to fallback", exc,
+                    )
+                    _mark_gemini_quota(exc)
                 raise
             if attempt < max_attempts:
                 delay = base_delay * (backoff ** (attempt - 1))
@@ -203,6 +327,49 @@ def _get_api_key() -> str:
 
 def _get_brave_api_key() -> str:
     return _get_config_value("brave_api_key", "BRAVE_API_KEY")
+
+
+def _get_newsapi_key() -> str:
+    """Resolve the NewsAPI key: env var, then config.yaml, then api_keys.json."""
+    env_val = os.environ.get("NEWSAPI_KEY", "").strip()
+    if env_val:
+        return env_val
+    yaml_val = str(_read_config_yaml().get("newsapi_api_key", "")).strip()
+    if yaml_val:
+        return yaml_val
+    return _get_config_value("newsapi_api_key", "")
+
+
+def _read_config_yaml() -> dict:
+    """Best-effort read of config.yaml (never raises; {} on any failure)."""
+    try:
+        import yaml
+        data = yaml.safe_load((BASE_DIR / "config" / "config.yaml").read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _get_news_sources() -> list[str]:
+    """Ordered news chain from config.yaml ``news_sources``, else the default.
+
+    Accepts either a YAML list or a whitespace/comma-separated string.
+    Unknown source names are left in place so a typo is visible in the log.
+    """
+    raw = _read_config_yaml().get("news_sources") or DEFAULT_NEWS_SOURCES
+    if isinstance(raw, str):
+        raw = [s for s in re.split(r"[,\s]+", raw) if s]
+    sources = [str(s).strip().lower() for s in raw if str(s).strip()]
+    return sources or list(DEFAULT_NEWS_SOURCES)
+
+
+def _get_rss_feeds() -> list[str]:
+    """RSS fallback feed URLs from config.yaml ``news_rss_feeds``, else defaults."""
+    raw = _read_config_yaml().get("news_rss_feeds") or DEFAULT_NEWS_RSS_FEEDS
+    if isinstance(raw, str):
+        raw = [s for s in re.split(r"\s+", raw) if s]
+    feeds = [str(f).strip() for f in raw if str(f).strip()]
+    return feeds or list(DEFAULT_NEWS_RSS_FEEDS)
 
 
 # ── Diagnostics ─────────────────────────────────────────────────────────────
@@ -397,6 +564,334 @@ def _brave_search(query: str, max_results: int = 6) -> list[dict]:
     return results
 
 
+# ── News fallback sources (NewsAPI → RSS) ──────────────────────────────────
+
+NEWSAPI_URL = "https://newsapi.org/v2/everything"
+
+_RSS_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+)
+
+
+def _noop_abort(exc: BaseException) -> None:
+    logger.warning("RSS feed failed fast (%s)", exc)
+
+
+def _on_gemini_news_abort(exc: BaseException) -> None:
+    if isinstance(exc, NewsEmpty):
+        logger.info(
+            "Gemini news: genuine empty result — falling through to next source",
+        )
+    elif isinstance(exc, (NewsQuotaExhausted, NewsRateLimited)) or _is_quota_exhausted(exc):
+        logger.error(
+            "Gemini news: quota / rate-limit hit (HTTP 429 or quota error body) — "
+            "failing fast, no retry, falling through to next source",
+        )
+        _mark_gemini_quota(exc)
+    else:
+        logger.warning("Gemini news failed with non-transient error (%s)", exc)
+
+
+def _on_newsapi_abort(exc: BaseException) -> None:
+    if isinstance(exc, NewsQuotaExhausted):
+        logger.error(
+            "NewsAPI: quota exhausted (HTTP 429 or quota error body) — failing "
+            "fast, falling through to next source",
+        )
+        status_store.mark_status("newsapi", STATUS_QUOTA_EXCEEDED, error=str(exc))
+    elif isinstance(exc, NewsRateLimited):
+        logger.error(
+            "NewsAPI: rate-limited (%s) — failing fast, falling through", exc,
+        )
+        status_store.mark_status("newsapi", STATUS_QUOTA_EXCEEDED, error=str(exc))
+    elif isinstance(exc, NewsEmpty):
+        logger.info("NewsAPI: genuine empty result — falling through to next source")
+    else:
+        logger.warning("NewsAPI failed with non-transient error (%s)", exc)
+
+
+def _gemini_news_items(query: str, n: int = 8) -> list[dict]:
+    """Google-grounded news via Gemini (the "Google Custom Search" leg).
+
+    Asks for a numbered ``Headline - Source`` list and parses it into item
+    dicts shaped like the other backends. Raises ``NewsEmpty`` when Gemini
+    delivers nothing parseable (genuine empty), and the genai SDK's own
+    quota exception (HTTP 429 / RESOURCE_EXHAUSTED) otherwise.
+    """
+    from google import genai
+
+    client = genai.Client(api_key=_get_api_key())
+    response = client.models.generate_content(
+        model="gemini-2.0-flash",
+        contents=(
+            f"{query}\n"
+            f"Return the top {n} current news stories as a numbered list, one "
+            "per line, formatted as: <Headline> - <Source Name>. "
+            "No commentary, no markdown beyond the number."
+        ),
+        config={"tools": [{"google_search": {}}]},
+    )
+
+    text = ""
+    for part in response.candidates[0].content.parts:
+        if hasattr(part, "text") and part.text:
+            text += part.text
+    text = text.strip()
+    if not text:
+        raise NewsEmpty("Gemini returned an empty response.")
+
+    items: list[dict] = []
+    for line in text.splitlines():
+        line = re.sub(r'^\s*[\d]+[\.\)\-]\s*', '', line.strip())
+        if not line or len(line) < 10:
+            continue
+        parts = re.split(r'\s+[-–—]\s+', line, maxsplit=1)
+        title = parts[0].strip()
+        src = parts[1].strip() if len(parts) > 1 else "Google Search"
+        items.append({"title": title, "snippet": "", "url": "", "source": src})
+        if len(items) >= n:
+            break
+
+    if not items:
+        raise NewsEmpty("Gemini returned text but no parseable headlines.")
+
+    _mark_gemini_ok()
+    return items
+
+
+def _gemini_news(query: str) -> list[dict]:
+    """Gemini news leg with backoff retry for transient failures only."""
+    return _retry(
+        lambda: _gemini_news_items(query),
+        label="Gemini news",
+        on_abort=_on_gemini_news_abort,
+    )
+
+
+def _newsapi_news(query: str, max_results: int = 8) -> list[dict]:
+    """NewsAPI.org ``/v2/everything`` fallback (free tier, API key required).
+
+    Returns [] (silently skipped) when no key is configured. Raises the
+    classified error otherwise: quota/rate-limit (429 / quota body) fails fast;
+    network / 5xx is retried by the caller; genuine empty raises ``NewsEmpty``.
+    """
+    api_key = _get_newsapi_key()
+    if not api_key:
+        logger.info(
+            "NewsAPI skipped — no newsapi_api_key configured "
+            "(set NEWSAPI_KEY env var, config/newsapi_api_key, or api_keys.json)",
+        )
+        return []
+
+    status: int | None = None
+    body = ""
+    try:
+        resp = requests.get(
+            NEWSAPI_URL,
+            params={
+                "q": query, "language": "en", "pageSize": str(max_results),
+                "sortBy": "publishedAt", "apiKey": api_key,
+            },
+            timeout=10,
+        )
+        status = resp.status_code
+        body = resp.text
+    except requests.exceptions.RequestException as e:
+        status_store.mark_status("newsapi", STATUS_ERROR, error=str(e))
+        raise _classify_http_failure(status, body, exc=e) from e
+
+    if status == 429 or _looks_like_quota(body):
+        status_store.mark_status("newsapi", STATUS_QUOTA_EXCEEDED, error=body[:200])
+        raise NewsQuotaExhausted(
+            f"NewsAPI {status} quota/rate limit", status=status, body=body,
+        )
+    if status != 200:
+        raise _classify_http_failure(status, body)
+
+    try:
+        data = resp.json()
+    except Exception as e:
+        raise NewsSourceError(
+            f"NewsAPI JSON parse failed ({e})", status=status, body=body,
+        ) from e
+
+    if data.get("status") == "error":
+        code = data.get("code", "") or ""
+        message = str(data.get("message", ""))
+        if code in ("rateLimited", "maximumResultsReached") or "quota" in message.lower():
+            status_store.mark_status("newsapi", STATUS_QUOTA_EXCEEDED, error=body[:200])
+            raise NewsQuotaExhausted(
+                f"NewsAPI error code={code}", status=status, body=body,
+            )
+        raise NewsSourceError(
+            f"NewsAPI error code={code}", status=status, body=body,
+        )
+
+    articles = data.get("articles") or []
+    if not articles:
+        raise NewsEmpty("NewsAPI returned 0 articles", status=status, body=body)
+
+    items: list[dict] = []
+    for a in articles[:max_results]:
+        title = (a.get("title") or "").strip()
+        if not title or title.lower().startswith("[removed]"):
+            continue
+        items.append({
+            "title": title,
+            "snippet": (a.get("description") or "")[:200],
+            "url": a.get("url") or "",
+            "source": ((a.get("source") or {}).get("name") or "NewsAPI"),
+        })
+    if not items:
+        raise NewsEmpty("NewsAPI returned 0 valid articles", status=status, body=body)
+
+    status_store.mark_status("newsapi", STATUS_OK)
+    return items
+
+
+def _newsapi_news_retry(query: str) -> list[dict]:
+    """NewsAPI leg with backoff retry for transient failures only."""
+    return _retry(
+        lambda: _newsapi_news(query),
+        label="NewsAPI news",
+        on_abort=_on_newsapi_abort,
+    )
+
+
+def _rss_feed_name(url: str) -> str:
+    try:
+        from urllib.parse import urlparse
+        host = urlparse(url).netloc
+        return host.split(".")[-2] if host else "RSS"
+    except Exception:
+        return "RSS"
+
+
+def _rss_news(query: str, max_results: int = 8) -> list[dict]:
+    """No-API-key last resort: pull 2-3 reliable general RSS feeds.
+
+    Returns [] (skipped) when no feeds are configured or feedparser is missing.
+    Per-feed network failures are retried with backoff, then that feed is
+    skipped; a genuine "nothing matches" raises ``NewsEmpty``. Query filtering:
+    the Google News search feed applies the query server-side, while general
+    feeds are filtered client-side by token overlap in the headline.
+    """
+    feeds = _get_rss_feeds()
+    if not feeds:
+        logger.info("RSS news skipped — no feeds configured")
+        return []
+    try:
+        import feedparser
+    except ImportError:
+        logger.warning(
+            "RSS news unavailable — feedparser is not installed "
+            "(pip install feedparser)",
+        )
+        return []
+
+    query_tokens = {
+        t.lower() for t in re.findall(r"[a-zA-Z0-9']+", query or "")
+        if len(t) > 2
+    }
+    items: list[dict] = []
+    failures: list[str] = []
+
+    for feed_url in feeds:
+        url = feed_url.replace("{query}", quote_plus(query or ""))
+        try:
+            resp = _retry(
+                lambda: requests.get(
+                    url, headers={"User-Agent": _RSS_USER_AGENT}, timeout=10,
+                ),
+                label=f"RSS {url}",
+                on_abort=_noop_abort,
+            )
+        except Exception as e:
+            failures.append(f"{url}: {type(e).__name__}")
+            continue
+        if resp.status_code != 200:
+            failures.append(f"{url}: HTTP {resp.status_code}")
+            _log_provider_zero("rss", url, status=resp.status_code, body=resp.text)
+            continue
+
+        try:
+            parsed = feedparser.parse(resp.content)
+        except Exception as e:
+            failures.append(f"{url}: parse {type(e).__name__}")
+            continue
+
+        for entry in parsed.entries:
+            title = (getattr(entry, "title", "") or "").strip()
+            if not title:
+                continue
+            title_l = title.lower()
+            if query_tokens and not (
+                query_tokens & set(re.findall(r"[a-zA-Z0-9']+", title_l))
+            ):
+                continue
+            summary = getattr(entry, "summary", "") or getattr(entry, "description", "") or ""
+            summary = re.sub(r"<[^>]+>", "", summary).strip()[:200]
+            src = getattr(entry, "source", None)
+            items.append({
+                "title": title,
+                "snippet": summary,
+                "url": getattr(entry, "link", "") or "",
+                "source": (src or {}).get("title") or _rss_feed_name(url),
+            })
+            if len(items) >= max_results:
+                break
+        if len(items) >= max_results:
+            break
+
+    if not items:
+        detail = "; ".join(failures) if failures else "no feed matched the query"
+        raise NewsEmpty(f"RSS returned no matching stories ({detail})")
+
+    logger.info("RSS fallback delivered %d item(s)", len(items))
+    return items[:max_results]
+
+
+def _news_source(source: str, gemini_query: str, ddg_query: str) -> list[dict]:
+    """Run one named source from the news chain.
+
+    Returns item dicts on success; returns [] only when the source is NOT
+    configured (e.g. missing API key — skip silently); raises a
+    ``NewsSourceError`` subclass when the source genuinely failed so the chain
+    records the category and falls through.
+    """
+    source = (source or "").strip().lower()
+    if source == "gemini":
+        if not _gemini_available():
+            logger.info(
+                "Gemini known quota_exceeded — news falls through immediately",
+            )
+            raise NewsQuotaExhausted("Gemini already known quota-exhausted")
+        return _gemini_news(gemini_query)
+    if source == "newsapi":
+        return _newsapi_news_retry(ddg_query)
+    if source == "duckduckgo":
+        items = _ddg_news(ddg_query, max_results=8)
+        if not items:
+            raise NewsEmpty("DuckDuckGo news returned 0 results")
+        return items
+    if source == "brave":
+        if not _get_brave_api_key():
+            logger.info("Brave news skipped in chain — no brave_api_key configured")
+            return []
+        items = _brave_search(ddg_query, max_results=8)
+        if not items:
+            st = status_store.get_status("brave_search").get("status")
+            if st == STATUS_QUOTA_EXCEEDED:
+                raise NewsQuotaExhausted("Brave search quota/rate limit hit")
+            raise NewsEmpty("Brave news returned 0 results")
+        return items
+    if source == "rss":
+        return _rss_news(ddg_query)
+    logger.warning("Unknown news source in chain: %r — skipping", source)
+    return []
+
+
 def _format_ddg(query: str, results: list[dict]) -> str:
     if not results:
         return f"No results found for: {query}"
@@ -518,96 +1013,80 @@ def _search(query: str) -> str:
     return _format_ddg(query, results)
 
 
+ALL_SOURCES_UNAVAILABLE_MSG = (
+    "News sources are unavailable right now. Please try again later."
+)
+
+
 def _news(query: str) -> str:
+    """Fetch news via the configurable fallback chain.
+
+    Chain order comes from ``news_sources`` in config.yaml (default
+    ``gemini → newsapi → duckduckgo → brave → rss``). Each source is tried in
+    order; transient failures are retried with exponential backoff (3 attempts,
+    1 s base, doubling), quota / rate-limit failures fail fast and fall through
+    immediately, and genuine empty results fall through too. Every failure
+    category is logged distinctly. When all sources fail, the user gets an
+    explicit "News sources are unavailable right now" message instead of a
+    silent "no results". Updates ``news_status`` for the dashboard.
     """
-    Runs Gemini grounded search AND a fallback leg (DDG news → Brave) in
-    parallel. Returns whichever delivers a valid result first; cancels the
-    other. Updates ``news_status`` so the dashboard can display the real state.
-    """
+    query = (query or "").strip()
     gemini_query = f"latest news today: {query}" if query else "top world news today"
     ddg_query = query if query else "world news today"
 
-    result_box: list[str | None] = [None]
-    lock = threading.Lock()
-    done_evt = threading.Event()
-    # If Gemini is already known quota-exhausted we don't start its thread, so a
-    # single DDG failure is enough to settle the race (failures >= 2).
-    failures: list[int] = [0 if _gemini_available() else 1]
-    used_backend: list[str] = [""]
+    chain = _get_news_sources()
+    logger.info("News chain (config order): %s", chain)
 
-    def _store(r: str | None, backend: str) -> None:
-        if r and len(r) > 60:
-            with lock:
-                if result_box[0] is None:
-                    result_box[0] = r
-                    used_backend[0] = backend
-            done_evt.set()
-        else:
-            with lock:
-                failures[0] += 1
-                if failures[0] >= 2:
-                    done_evt.set()
-
-    def _try_gemini():
+    failures: list[str] = []
+    for source in chain:
         try:
-            r = _gemini_search_retry(gemini_query, label="Gemini news")
-            _store(r, "gemini")
-        except Exception as e:
-            logger.warning("Gemini news failed (%s)", e)
-            _store(None, "gemini")
+            items = _news_source(source, gemini_query, ddg_query)
+        except NewsSourceError as exc:
+            failures.append(f"{source}: {exc.category}")
+            logger.info(
+                "News chain: %s fell through (category=%s status=%s body=%r)",
+                source, exc.category, exc.status, exc.excerpt,
+            )
+            continue
+        except Exception as exc:
+            if _is_quota_exhausted(exc):
+                failures.append(f"{source}: quota")
+            else:
+                failures.append(f"{source}: transient ({type(exc).__name__})")
+            logger.error("News chain: %s failed after retries (%s)", source, exc)
+            continue
 
-    def _try_ddg():
-        try:
-            results = _ddg_news(ddg_query, max_results=8)
-            backend = "duckduckgo"
-            if not results:
-                results = _brave_search(ddg_query, max_results=8)
-                backend = "brave"
-            if not results:
-                _store(None, "duckduckgo")
-                return
-            r = _format_news(ddg_query, results)
-            _store(r, backend)
-        except Exception as e:
-            logger.warning("News fallback failed (%s)", e)
-            _store(None, "duckduckgo")
+        if not items:
+            # Source not configured (e.g. missing API key) — skipped silently.
+            failures.append(f"{source}: not_configured")
+            continue
 
-    if _gemini_available():
-        threading.Thread(target=_try_gemini, daemon=True).start()
-    else:
-        logger.info("Gemini known quota_exceeded — news will use DDG then Brave")
-    threading.Thread(target=_try_ddg, daemon=True).start()
-
-    done_evt.wait(timeout=12.0)
-    result = result_box[0] or f"No news found for: {query}"
-
-    # Update global news status for the dashboard
-    if result_box[0]:
-        headlines = []
-        raw = result_box[0]
-        for line in raw.split("\n"):
-            m = re.match(r'^\d+[\.\)\-]\s*(.+)$', line.strip())
-            if m:
-                headlines.append(m.group(1))
+        r = _format_news(ddg_query, items)
+        headlines = [it.get("title", "") for it in items if it.get("title")]
         news_status.update(
             success=True,
-            source=used_backend[0],
+            source=source,
             story_count=len(headlines),
             headlines=headlines,
-            raw_text=raw,
+            raw_text=r,
             error="",
         )
-    else:
-        news_status.update(
-            success=False,
-            source="",
-            error=result,
-            story_count=0,
-            headlines=[],
-            raw_text="",
-        )
+        logger.info("News delivered via %s (%d headline(s))", source, len(headlines))
+        return r
 
-    return result
+    logger.error(
+        "ALL news sources failed: %s",
+        "; ".join(failures) or "no sources configured",
+    )
+    news_status.update(
+        success=False,
+        source="",
+        error=ALL_SOURCES_UNAVAILABLE_MSG,
+        story_count=0,
+        headlines=[],
+        raw_text="",
+    )
+    return ALL_SOURCES_UNAVAILABLE_MSG
 
 
 def _research(query: str) -> str:

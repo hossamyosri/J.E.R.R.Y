@@ -35,9 +35,10 @@ from PyQt6.QtGui import (
     QPen, QPixmap, QPolygonF, QRadialGradient, QShortcut,
 )
 from PyQt6.QtWidgets import (
-    QApplication, QFileDialog, QFrame, QGraphicsOpacityEffect, QHBoxLayout,
-    QLabel, QLineEdit, QMainWindow, QPushButton, QScrollArea, QSizePolicy,
-    QSplitter, QStackedWidget, QTextEdit, QVBoxLayout, QWidget, QProgressBar,
+    QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFrame,
+    QGraphicsOpacityEffect, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+    QMainWindow, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSlider,
+    QSpinBox, QSplitter, QStackedWidget, QTextEdit, QVBoxLayout, QWidget,
 )
 
 def _base_dir() -> Path:
@@ -56,6 +57,33 @@ def _read_full_config() -> dict:
         return json.loads(API_FILE.read_text(encoding="utf-8"))
     except Exception:
         return {}
+
+
+def _mirror_runtime_config(cfg) -> None:
+    """Mirror runtime voice/TTS fields into api_keys.json for the legacy
+    readers (ui._read_full_config) that still read that file.
+
+    AppConfig.save() persists the full set to config.yaml, but several UI
+    read-outs pull from api_keys.json, so the fields the HUD settings panel
+    edits are kept in sync when it is applied.  LLM provider selection and
+    model live in config/providers.json (provider_config), so they are NOT
+    mirrored here.
+    """
+    try:
+        data = _read_full_config()
+        data.update({
+            "wake_word_enabled":  bool(cfg.wake_word_enabled),
+            "wake_word":          cfg.wake_word or "hey_jarvis",
+            "wake_sensitivity":   float(cfg.wake_sensitivity or 0.5),
+            "barge_in_enabled":   bool(cfg.barge_in_enabled),
+            "barge_in_debounce_ms": int(cfg.barge_in_debounce_ms or 300),
+            "tts_engine":         cfg.tts_engine or "edgetts",
+            "tts_voice":          cfg.tts_voice or "en-US-GuyNeural",
+            "tts_speed":          float(cfg.tts_speed or 1.0),
+        })
+        API_FILE.write_text(json.dumps(data, indent=4), encoding="utf-8")
+    except Exception as e:
+        logger.warning("Could not mirror runtime config to api_keys.json: %s", e)
 
 
 _DEFAULT_W, _DEFAULT_H = 980, 700
@@ -331,6 +359,12 @@ class HudCanvas(QWidget):
         self.state    = "INITIALISING"
         self._assistant_name = assistant_name
 
+        # Gesture / action confirmation flash (transient text near the core)
+        self._flash_text  = ""
+        self._flash_color = None
+        self._flash_dur   = 1.6
+        self._flash_until = 0.0
+
         self._tick      = 0
         self._core_glow = 0.5
         self._tgt_glow  = 0.5
@@ -340,6 +374,13 @@ class HudCanvas(QWidget):
         self._last_t    = time.time()
         self._frame     = 0
         self._style_log_t = 0.0   # throttle for _draw_core style debug log
+
+        # Live voice amplitude — pushed from a worker thread via
+        # MainWindow._amp_sig (queued) → set_amplitude(); smoothed here and
+        # decayed in _step() toward 0 so idle visuals keep baseline breathing.
+        self._amp_raw    = 0.0   # latest raw RMS pushed from the audio thread
+        self._amp_smooth = 0.0   # exponentially smoothed value (render side)
+        self._amp_last_t = 0.0   # monotonic-ish wall time of last push
 
         self._ambient_part: list[list[float]] = []
 
@@ -779,13 +820,24 @@ class HudCanvas(QWidget):
         raw = math.sin(self._breath) * 0.5 + 0.5
         breath_val = smoothstep(raw)
 
+        # ── Live voice amplitude — decays toward 0 when idle / between pushes ─
+        # While SPEAKING or LISTENING the value is kept alive by incoming RMS
+        # pushes; in any other state it settles back to 0 quickly (faster in
+        # SLEEP) so the baseline breathing animation is untouched.
+        amp_drive = self.speaking or self.state == "LISTENING"
+        if amp_drive:
+            if time.time() - self._amp_last_t > 0.15:
+                self._amp_smooth = max(0.0, self._amp_smooth - dt * 1.5)
+        else:
+            self._amp_smooth = max(0.0, self._amp_smooth - dt * 3.0)
+
         # ── Core glow targeting (boosted for vibrant appearance) ──────────────
         if self.muted:
             self._tgt_glow = 0.20 + breath_val * 0.10
         elif self.speaking:
-            self._tgt_glow = 0.85 + breath_val * 0.15
+            self._tgt_glow = 0.85 + breath_val * 0.15 + self._amp_smooth * 0.15
         elif self.state == "LISTENING":
-            self._tgt_glow = 0.55 + breath_val * 0.20
+            self._tgt_glow = 0.55 + breath_val * 0.20 + self._amp_smooth * 0.12
         elif self.state in ("THINKING", "PROCESSING"):
             self._tgt_glow = 0.40 + breath_val * 0.15
         else:
@@ -918,6 +970,32 @@ class HudCanvas(QWidget):
         ]
 
         self.update()
+
+    def flash(self, text: str, color: str | None = None, duration: float = 1.6) -> None:
+        """Show a brief confirmation flash on the HUD (gesture feedback).
+
+        Must be called on the Qt main thread; the gesture thread reaches this
+        via MainWindow._gesture_flash_sig (queued)."""
+        self._flash_text  = str(text or "")
+        self._flash_color = color
+        self._flash_dur   = max(0.3, float(duration))
+        self._flash_until = time.monotonic() + self._flash_dur
+        self.update()
+
+    def set_amplitude(self, amp: float) -> None:
+        """Thread-safe: called on the Qt main thread (queued via
+        MainWindow._amp_sig) with a normalized 0..1 voice amplitude computed by
+        a worker thread. Exponential smoothing (80/20) tracks speech energy
+        without jitter; _step() decays the value back toward 0 when idle."""
+        amp = max(0.0, min(1.0, amp))
+        self._amp_raw = amp
+        now = time.time()
+        dt = now - self._amp_last_t
+        self._amp_last_t = now
+        if dt <= 0.0 or dt > 0.5:
+            self._amp_smooth = amp
+        else:
+            self._amp_smooth = self._amp_smooth * 0.8 + amp * 0.2
 
     # ─────────────────────────────────────────────────────────────────────────
     def _draw_core(self, p: QPainter, cx: float, cy: float, fw: float):
@@ -1060,7 +1138,8 @@ class HudCanvas(QWidget):
         raw = math.sin(self._breath) * 0.5 + 0.5
         breath_val = smoothstep(raw)
         is_muted = self.muted
-        breathe_scale = 0.88 + breath_val * 0.12
+        amp = self._amp_smooth   # live voice amplitude 0..1 (decays to 0 when idle)
+        breathe_scale = 0.88 + breath_val * 0.12 + amp * 0.10
         R = fw * 0.35
         base_r = fw * 0.30   # particle-cloud base radius (web-dashboard HTML)
 
@@ -1081,9 +1160,10 @@ class HudCanvas(QWidget):
 
         # ── 1) Outer volumetric glow (layered fading circles) ─────────────────
         layers = 10 if self.speaking else 7
+        amp_grow = 1.0 + amp * 0.06   # subtle radial swell with voice energy
         for i in range(layers):
             fade = 1.0 - i / layers
-            r = base_r * 0.9 * (1.0 + i * 0.12)
+            r = base_r * 0.9 * (1.0 + i * 0.12) * amp_grow
             a = max(0, min(255, int(glow * 0.5 * fade * fade * 255)))
             if a < 3:
                 continue
@@ -1094,14 +1174,16 @@ class HudCanvas(QWidget):
 
         # ── 2) Particle cloud — gaussian radial density, bob, twinkle ─────────
         cloud_a = max(0.0, min(1.0, glow * 0.9))
+        spread = 1.0 + amp * 0.10    # cloud spreads outward with voice energy
+        bright = 0.85 + amp * 0.30   # particle brightness follows the voice
         for pt in self._sphere_particles:
             bob = 1.0 + 0.12 * math.sin(self._cloud_t * pt["speed"] + pt["phase"])
-            radius_px = pt["r"] * base_r * bob
+            radius_px = pt["r"] * base_r * bob * spread
             x = cx + radius_px * math.cos(pt["theta"])
             y = cy + radius_px * math.sin(pt["theta"])
             brightness = 1.0 - pt["r"]
             twinkle = 0.7 + 0.3 * math.sin(self._cloud_t * 2.0 + pt["phase"] * 3.0)
-            ca = max(0, min(255, int(cloud_a * twinkle * 255)))
+            ca = max(0, min(255, int(cloud_a * twinkle * bright * 255)))
             if ca < 2:
                 continue
             size = 0.8 + brightness * 1.5
@@ -2083,6 +2165,17 @@ class HudCanvas(QWidget):
                         p.drawLine(QPointF(wx0 + i * bw + bw / 2, wf_mid - hgt),
                                    QPointF(wx0 + i * bw + bw / 2, wf_mid))
         # else: idle — nothing shown, just the core and ambient particles
+
+        # ── 8) Gesture / action confirmation flash (transient) ─────────────
+        if self._flash_text and time.monotonic() < self._flash_until:
+            remain  = self._flash_until - time.monotonic()
+            frac    = min(1.0, remain / max(self._flash_dur, 0.001))
+            alpha   = max(1, min(255, int(255 * min(1.0, frac * 2.5))))
+            fy      = cy + fw * 0.42 + 42
+            p.setFont(QFont("Courier New", 11, QFont.Weight.Bold))
+            p.setPen(QPen(qcol(self._flash_color or C.ACC, alpha), 1))
+            p.drawText(QRectF(0, fy, W, 26), Qt.AlignmentFlag.AlignCenter,
+                       f"◈  {self._flash_text}")
 
 
 class MetricBar(QWidget):
@@ -3161,6 +3254,683 @@ class CustomizeOverlay(QWidget):
         self.hide()
 
 
+class SettingsOverlay(QWidget):
+    """Floating HUD settings panel — voice, LLM provider, AI keys, appearance
+    and system settings.
+
+    AppConfig-backed fields (wake word, barge-in, TTS, appearance, news order,
+    degraded start) are written through AppConfig.update()/save() (config.yaml).
+    AI provider selection + per-provider keys are written through the shared
+    core.provider_config singleton (config/providers.json) — the same object
+    AIRouter reads on every call, so routing changes apply to already-running
+    subsystems without a restart.  Nothing is applied live: edits take effect
+    only on "SAVE & APPLY" (Cancel discards everything).
+    """
+
+    applied = pyqtSignal()
+    _OW, _OH = 560, 780
+
+    _TTS_ENGINES = (
+        ("edgetts",    "EdgeTTS — Microsoft (free, needs internet)"),
+        ("kokoro",     "Kokoro — offline neural (~330 MB)"),
+        ("elevenlabs", "ElevenLabs — cloud (API key required)"),
+    )
+
+    def __init__(self, config=None, parent=None):
+        from core.config import AppConfig, DEFAULT_NEWS_SOURCES
+        from core.provider_config import config as provider_config
+        from core.provider_registry import get_provider_meta, get_registered_providers
+        self._config = config or AppConfig.load()
+        self._provider_config = provider_config
+        self._provider_config.load()   # merge providers.json defaults into memory
+        self._providers = get_registered_providers()
+        self._news_defaults = list(DEFAULT_NEWS_SOURCES)
+        self._sel_theme = ""
+        self._initial_theme = (self._config.theme or "").strip() or "midnight_calm"
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setStyleSheet(f"""
+            SettingsOverlay {{
+                background: rgba(0, 6, 10, 245);
+                border: 1px solid {C.BORDER_B};
+                border-radius: 6px;
+            }}
+        """)
+        _root = QVBoxLayout(self)
+        _root.setContentsMargins(0, 0, 0, 0)
+        self._scroll = QScrollArea()
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._scroll.setStyleSheet(f"""
+            QScrollArea {{ background: transparent; border: none; }}
+            QScrollBar:vertical {{ width: 5px; background: transparent; }}
+            QScrollBar::handle:vertical {{ background: {C.BORDER_B};
+                border-radius: 2px; min-height: 20px; }}
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
+        """)
+        _content = QWidget()
+        _content.setStyleSheet("background: transparent;")
+        lay = QVBoxLayout(_content)
+        lay.setContentsMargins(24, 18, 24, 18)
+        lay.setSpacing(8)
+        self._scroll.setWidget(_content)
+        _root.addWidget(self._scroll)
+
+        def _lbl(txt, fs=9, bold=False, color=C.PRI, align=Qt.AlignmentFlag.AlignCenter):
+            w = QLabel(txt); w.setAlignment(align)
+            w.setFont(QFont("Courier New", fs,
+                            QFont.Weight.Bold if bold else QFont.Weight.Normal))
+            w.setStyleSheet(f"color: {color}; background: transparent;")
+            return w
+
+        _fs = (f"QLineEdit {{ background: #000d12; color: {C.TEXT}; "
+               f"border: 1px solid {C.BORDER}; border-radius: 3px; padding: 4px 8px; }}"
+               f"QLineEdit:focus {{ border: 1px solid {C.PRI}; }}")
+
+        def _sep():
+            s = QFrame(); s.setFrameShape(QFrame.Shape.HLine)
+            s.setStyleSheet(f"color: {C.BORDER}; margin: 2px 0;")
+            return s
+
+        def _sec_header(txt):
+            return _lbl(txt, 8, True, C.TEXT_MED, Qt.AlignmentFlag.AlignLeft)
+
+        def _checkbox():
+            cb = QCheckBox()
+            cb.setFont(QFont("Courier New", 9))
+            cb.setCursor(Qt.CursorShape.PointingHandCursor)
+            cb.setStyleSheet(f"""
+                QCheckBox {{ color: {C.TEXT}; spacing: 7px; }}
+                QCheckBox::indicator {{
+                    width: 14px; height: 14px;
+                    border: 1px solid {C.BORDER_B}; border-radius: 3px;
+                    background: #000d12;
+                }}
+                QCheckBox::indicator:checked {{
+                    background: {C.PRI}; border-color: {C.PRI};
+                }}
+            """)
+            return cb
+
+        def _combo():
+            cb = QComboBox()
+            cb.setFont(QFont("Courier New", 9))
+            cb.setCursor(Qt.CursorShape.PointingHandCursor)
+            cb.setStyleSheet(f"""
+                QComboBox {{
+                    background: #000d12; color: {C.TEXT};
+                    border: 1px solid {C.BORDER}; border-radius: 3px;
+                    padding: 4px 8px;
+                }}
+                QComboBox:focus {{ border: 1px solid {C.PRI}; }}
+                QComboBox::drop-down {{ border: none; width: 22px; }}
+                QComboBox::down-arrow {{
+                    image: none; border-left: 4px solid transparent;
+                    border-right: 4px solid transparent;
+                    border-top: 5px solid {C.PRI_DIM};
+                    margin-right: 8px;
+                }}
+                QComboBox QAbstractItemView {{
+                    background: #0a0c12; color: {C.TEXT};
+                    border: 1px solid {C.BORDER_B};
+                    selection-background-color: {C.PRI_GHO};
+                    selection-color: {C.PRI};
+                    outline: none;
+                }}
+            """)
+            return cb
+
+        _slider_css = f"""
+            QSlider::groove:horizontal {{ height: 4px; background: {C.BORDER};
+                border-radius: 2px; }}
+            QSlider::sub-page:horizontal {{ background: {C.PRI_DIM};
+                border-radius: 2px; }}
+            QSlider::handle:horizontal {{
+                width: 13px; height: 13px; margin: -5px 0;
+                border-radius: 7px; background: {C.PRI};
+            }}
+        """
+
+        def _small_btn(txt, slot, w=58, h=24, color=C.TEXT_MED):
+            b = QPushButton(txt)
+            b.setFixedSize(w, h)
+            b.setFont(QFont("Courier New", 7))
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setStyleSheet(f"""
+                QPushButton {{
+                    background: transparent; color: {color};
+                    border: 1px solid {C.BORDER}; border-radius: 3px;
+                }}
+                QPushButton:hover {{ color: {C.TEXT}; border-color: {C.BORDER_B}; }}
+            """)
+            b.clicked.connect(slot)
+            return b
+
+        lay.addWidget(_lbl("☰  HUD SETTINGS", 12, True))
+        lay.addWidget(_sep())
+
+        # ── Wake word ───────────────────────────────────────────────────────
+        lay.addWidget(_sec_header("WAKE WORD"))
+        self._wake_cb = _checkbox()
+        self._wake_cb.setText("ENABLE WAKE WORD")
+        self._wake_cb.setChecked(self._config.is_wake_word_enabled())
+        lay.addWidget(self._wake_cb)
+
+        self._wake_fields = QWidget()
+        _wf = QVBoxLayout(self._wake_fields)
+        _wf.setContentsMargins(0, 0, 0, 0)
+        _wf.setSpacing(6)
+
+        self._wake_input = QLineEdit(self._config.get_wake_word())
+        self._wake_input.setPlaceholderText("e.g.  mark   or   hey jarvis")
+        self._wake_input.setFont(QFont("Courier New", 10))
+        self._wake_input.setFixedHeight(30)
+        self._wake_input.setStyleSheet(_fs)
+        _wf.addWidget(self._wake_input)
+
+        sens_row = QHBoxLayout(); sens_row.setSpacing(6)
+        sens_row.addWidget(_lbl("SENSITIVITY", 7, color=C.TEXT_DIM,
+                                align=Qt.AlignmentFlag.AlignLeft))
+        sens_row.addStretch()
+        self._sens_val = _lbl("", 7, True, C.PRI, Qt.AlignmentFlag.AlignRight)
+        sens_row.addWidget(self._sens_val)
+        _wf.addLayout(sens_row)
+
+        self._sens_slider = QSlider(Qt.Orientation.Horizontal)
+        self._sens_slider.setRange(0, 100)
+        sens = self._config.get_wake_sensitivity()
+        self._sens_slider.setValue(max(0, min(100, int(round(sens * 100)))))
+        self._sens_slider.setStyleSheet(_slider_css)
+        self._sens_slider.valueChanged.connect(self._on_sens_changed)
+        _wf.addWidget(self._sens_slider)
+        _wf.addWidget(_lbl("(higher = more sensitive)", 6, color=C.TEXT_DIM,
+                           align=Qt.AlignmentFlag.AlignLeft))
+
+        lay.addWidget(self._wake_fields)
+        self._wake_cb.toggled.connect(self._wake_fields.setEnabled)
+        self._on_sens_changed(self._sens_slider.value())
+
+        # ── Barge-in ────────────────────────────────────────────────────────
+        lay.addSpacing(4)
+        lay.addWidget(_sec_header("BARGE-IN"))
+        self._barge_cb = _checkbox()
+        self._barge_cb.setText("INTERRUPT WHILE SPEAKING")
+        self._barge_cb.setChecked(self._config.is_barge_in_enabled())
+        lay.addWidget(self._barge_cb)
+
+        self._barge_fields = QWidget()
+        _bf = QVBoxLayout(self._barge_fields)
+        _bf.setContentsMargins(0, 0, 0, 0)
+        _bf.setSpacing(6)
+        db_row = QHBoxLayout(); db_row.setSpacing(6)
+        db_row.addWidget(_lbl("VAD DEBOUNCE", 7, color=C.TEXT_DIM,
+                              align=Qt.AlignmentFlag.AlignLeft))
+        db_row.addStretch()
+        self._debounce_spin = QSpinBox()
+        self._debounce_spin.setRange(50, 2000)
+        self._debounce_spin.setSingleStep(50)
+        self._debounce_spin.setSuffix(" ms")
+        self._debounce_spin.setValue(self._config.get_barge_in_debounce())
+        self._debounce_spin.setFont(QFont("Courier New", 9))
+        self._debounce_spin.setFixedWidth(110)
+        self._debounce_spin.setStyleSheet(f"""
+            QSpinBox {{
+                background: #000d12; color: {C.TEXT};
+                border: 1px solid {C.BORDER}; border-radius: 3px; padding: 3px 6px;
+            }}
+            QSpinBox:focus {{ border: 1px solid {C.PRI}; }}
+        """)
+        db_row.addWidget(self._debounce_spin)
+        _bf.addLayout(db_row)
+        lay.addWidget(self._barge_fields)
+        self._barge_cb.toggled.connect(self._barge_fields.setEnabled)
+
+        # ── Text-to-speech ──────────────────────────────────────────────────
+        lay.addSpacing(4)
+        lay.addWidget(_sec_header("TEXT-TO-SPEECH"))
+        self._tts_combo = _combo()
+        for _val, _txt in self._TTS_ENGINES:
+            self._tts_combo.addItem(_txt, _val)
+        _idx = self._tts_combo.findData((self._config.tts_engine or "edgetts").lower())
+        self._tts_combo.setCurrentIndex(max(0, _idx))
+        lay.addWidget(self._tts_combo)
+
+        vrow = QHBoxLayout(); vrow.setSpacing(6)
+        vrow.addWidget(_lbl("VOICE", 7, color=C.TEXT_DIM,
+                            align=Qt.AlignmentFlag.AlignLeft))
+        vrow.addStretch()
+        self._voice_input = QLineEdit(self._config.tts_voice or "en-US-GuyNeural")
+        self._voice_input.setPlaceholderText("e.g.  en-US-GuyNeural")
+        self._voice_input.setFont(QFont("Courier New", 10))
+        self._voice_input.setFixedHeight(28)
+        self._voice_input.setFixedWidth(190)
+        self._voice_input.setStyleSheet(_fs)
+        vrow.addWidget(self._voice_input)
+        lay.addLayout(vrow)
+
+        spd_row = QHBoxLayout(); spd_row.setSpacing(6)
+        spd_row.addWidget(_lbl("SPEED", 7, color=C.TEXT_DIM,
+                               align=Qt.AlignmentFlag.AlignLeft))
+        spd_row.addStretch()
+        self._speed_spin = QDoubleSpinBox()
+        self._speed_spin.setRange(0.5, 2.0)
+        self._speed_spin.setSingleStep(0.05)
+        self._speed_spin.setDecimals(2)
+        self._speed_spin.setSuffix("×")
+        self._speed_spin.setValue(float(getattr(self._config, "tts_speed", 1.0) or 1.0))
+        self._speed_spin.setFont(QFont("Courier New", 9))
+        self._speed_spin.setFixedWidth(110)
+        self._speed_spin.setStyleSheet(f"""
+            QDoubleSpinBox {{
+                background: #000d12; color: {C.TEXT};
+                border: 1px solid {C.BORDER}; border-radius: 3px; padding: 3px 6px;
+            }}
+            QDoubleSpinBox:focus {{ border: 1px solid {C.PRI}; }}
+        """)
+        spd_row.addWidget(self._speed_spin)
+        lay.addLayout(spd_row)
+
+        self._el_key_row = QWidget()
+        _ek = QVBoxLayout(self._el_key_row)
+        _ek.setContentsMargins(0, 0, 0, 0)
+        _ek.setSpacing(4)
+        _ek.addWidget(_lbl("ELEVENLABS API KEY", 7, color=C.TEXT_DIM,
+                           align=Qt.AlignmentFlag.AlignLeft))
+        ek_row = QHBoxLayout(); ek_row.setSpacing(4)
+        self._el_key = QLineEdit()
+        self._el_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self._el_key.setPlaceholderText("sk-…  (only used by ElevenLabs)")
+        self._el_key.setFont(QFont("Courier New", 9))
+        self._el_key.setFixedHeight(28)
+        self._el_key.setStyleSheet(_fs)
+        ek_row.addWidget(self._el_key, 1)
+        _show = QPushButton("SHOW")
+        _show.setFixedSize(46, 26)
+        _show.setFont(QFont("Courier New", 7))
+        _show.setCursor(Qt.CursorShape.PointingHandCursor)
+        _show.setStyleSheet(f"""
+            QPushButton {{
+                background: transparent; color: {C.TEXT_MED};
+                border: 1px solid {C.BORDER}; border-radius: 3px;
+            }}
+            QPushButton:hover {{ color: {C.TEXT}; border-color: {C.BORDER_B}; }}
+        """)
+        _show.clicked.connect(self._el_key_show)
+        ek_row.addWidget(_show)
+        _ek.addLayout(ek_row)
+        lay.addWidget(self._el_key_row)
+        self._tts_combo.currentIndexChanged.connect(self._sync_tts_keys)
+        self._sync_tts_keys()
+
+        # ── LLM provider (registry-backed) ─────────────────────────────────
+        lay.addSpacing(4)
+        lay.addWidget(_sec_header("LLM PROVIDER"))
+
+        self._llm_default_combo = _combo()
+        for _pname in self._providers:
+            _meta = get_provider_meta(_pname)
+            self._llm_default_combo.addItem(_meta.get("display_name", _pname), _pname)
+        _idx = self._llm_default_combo.findData(self._provider_config.get_default_provider())
+        self._llm_default_combo.setCurrentIndex(max(0, _idx))
+        lay.addWidget(self._llm_default_combo)
+
+        _fb_row = QHBoxLayout(); _fb_row.setSpacing(6)
+        _fb_row.addWidget(_lbl("FALLBACK", 7, color=C.TEXT_DIM,
+                               align=Qt.AlignmentFlag.AlignLeft))
+        _fb_row.addStretch()
+        self._llm_fallback_combo = _combo()
+        self._llm_fallback_combo.addItem("NONE", "")
+        for _pname in self._providers:
+            _meta = get_provider_meta(_pname)
+            self._llm_fallback_combo.addItem(_meta.get("display_name", _pname), _pname)
+        _idx = self._llm_fallback_combo.findData(self._provider_config.get_fallback_provider())
+        self._llm_fallback_combo.setCurrentIndex(max(0, _idx))
+        self._llm_fallback_combo.setFixedWidth(220)
+        _fb_row.addWidget(self._llm_fallback_combo)
+        lay.addLayout(_fb_row)
+
+        _m_row = QHBoxLayout(); _m_row.setSpacing(6)
+        _m_row.addWidget(_lbl("MODEL", 7, color=C.TEXT_DIM,
+                              align=Qt.AlignmentFlag.AlignLeft))
+        _m_row.addStretch()
+        self._model_input = QLineEdit()
+        self._model_input.setPlaceholderText("e.g.  gemini-2.0-flash")
+        self._model_input.setFont(QFont("Courier New", 9))
+        self._model_input.setFixedHeight(28)
+        self._model_input.setFixedWidth(260)
+        self._model_input.setStyleSheet(_fs)
+        _m_row.addWidget(self._model_input)
+        lay.addLayout(_m_row)
+        self._llm_default_combo.currentIndexChanged.connect(self._sync_llm_model)
+        self._sync_llm_model()
+
+        _rout_note = _lbl("Routes every task to the default provider; the "
+                          "fallback is tried second.", 6, color=C.TEXT_DIM)
+        _rout_note.setWordWrap(True)
+        lay.addWidget(_rout_note)
+
+        # ── AI provider keys (single settings surface) ─────────────────────
+        lay.addSpacing(4)
+        from ui_providers import ProvidersSection
+        self._providers_section = ProvidersSection()
+        lay.addWidget(self._providers_section)
+
+        # ── Appearance ──────────────────────────────────────────────────────
+        lay.addSpacing(4)
+        lay.addWidget(_sec_header("APPEARANCE"))
+        _clr_row = QHBoxLayout(); _clr_row.setSpacing(6)
+        _clr_row.addWidget(_lbl("ACCENT COLOR", 7, color=C.TEXT_DIM,
+                                align=Qt.AlignmentFlag.AlignLeft))
+        _clr_row.addStretch()
+        self._color_input = QLineEdit(self._config.ui_color or DEFAULT_UI_COLOR)
+        self._color_input.setPlaceholderText("#00d4ff")
+        self._color_input.setFont(QFont("Courier New", 9))
+        self._color_input.setFixedHeight(26)
+        self._color_input.setFixedWidth(96)
+        self._color_input.setStyleSheet(_fs)
+        _clr_row.addWidget(self._color_input)
+        _clr_row.addWidget(_small_btn("DEFAULT",
+                                      lambda: self._color_input.setText(DEFAULT_UI_COLOR),
+                                      66, 24))
+        lay.addLayout(_clr_row)
+        lay.addWidget(_lbl("(color only — does not change shape)", 6,
+                           color=C.TEXT_DIM, align=Qt.AlignmentFlag.AlignLeft))
+
+        lay.addWidget(_lbl("HOLO THEME  (changes shape + colors)", 7,
+                           color=C.TEXT_DIM, align=Qt.AlignmentFlag.AlignLeft))
+        theme_row = QHBoxLayout(); theme_row.setSpacing(4)
+        theme_row.addStretch()
+        self._theme_btns: dict[str, QPushButton] = {}
+        from config.themes import THEMES as _THEMES
+        for tkey, tval in _THEMES.items():
+            cs = getattr(tval, "core_style", "particle_sphere")
+            btn = _ThemeDot(cs)
+            btn.setToolTip(tval.label)
+            btn.setProperty("theme_key", tkey)
+            c = tval.primary
+            border_c = "#ffffff" if tkey == self._initial_theme else tval.border
+            btn.setStyleSheet(f"""
+                QPushButton {{
+                    background: {c}; border: 2px solid {border_c};
+                    border-radius: 14px;
+                }}
+                QPushButton:hover {{ border-color: {tval.text}; }}
+            """)
+            btn.clicked.connect(lambda checked, k=tkey: self._select_theme(k))
+            theme_row.addWidget(btn)
+            self._theme_btns[tkey] = btn
+        theme_row.addStretch()
+        lay.addLayout(theme_row)
+        self._theme_name_lbl = _lbl(
+            _THEMES[self._initial_theme].label if self._initial_theme in _THEMES else "—",
+            7, color=C.TEXT_MED, align=Qt.AlignmentFlag.AlignCenter,
+        )
+        lay.addWidget(self._theme_name_lbl)
+
+        # ── System ──────────────────────────────────────────────────────────
+        lay.addSpacing(4)
+        lay.addWidget(_sec_header("SYSTEM"))
+        self._degraded_cb = _checkbox()
+        self._degraded_cb.setText("ALLOW START WITHOUT API KEYS")
+        self._degraded_cb.setChecked(bool(self._config.allow_degraded_start))
+        lay.addWidget(self._degraded_cb)
+        _deg_note = _lbl("Lets the app boot with no Gemini key (degraded mode). "
+                         "Takes effect at the next launch.", 6, color=C.TEXT_DIM)
+        _deg_note.setWordWrap(True)
+        lay.addWidget(_deg_note)
+
+        lay.addWidget(_lbl("NEWS SOURCE ORDER  (top tried first)", 7,
+                           color=C.TEXT_DIM, align=Qt.AlignmentFlag.AlignLeft))
+        _news_row = QHBoxLayout(); _news_row.setSpacing(6)
+        self._news_list = QListWidget()
+        self._news_list.setFixedHeight(92)
+        self._news_list.setFont(QFont("Courier New", 8))
+        self._news_list.setStyleSheet(f"""
+            QListWidget {{
+                background: #000d12; color: {C.TEXT};
+                border: 1px solid {C.BORDER}; border-radius: 3px;
+            }}
+            QListWidget::item {{ padding: 1px 4px; }}
+            QListWidget::item:selected {{ background: {C.PRI_GHO}; color: {C.PRI}; }}
+        """)
+        for _s in (self._config.news_sources or self._news_defaults):
+            self._news_list.addItem(str(_s))
+        _news_row.addWidget(self._news_list, 1)
+        _btn_col = QVBoxLayout(); _btn_col.setSpacing(4)
+        for _t, _fn in (("▲ UP", self._news_up), ("▼ DOWN", self._news_down),
+                        ("RESET", self._news_reset)):
+            _btn_col.addWidget(_small_btn(_t, _fn, 58, 24))
+        _btn_col.addStretch()
+        _news_row.addLayout(_btn_col)
+        lay.addLayout(_news_row)
+
+        # Pre-fill the masked ElevenLabs key field from the legacy store.
+        try:
+            from memory.config_manager import load_api_keys
+            self._el_key.setText(load_api_keys().get("elevenlabs_api_key", ""))
+        except Exception:
+            pass
+
+        # ── Validation readout + actions ────────────────────────────────────
+        lay.addSpacing(4)
+        self._warn_lbl = _lbl("", 7, color=C.MUTED_C, align=Qt.AlignmentFlag.AlignCenter)
+        self._warn_lbl.setWordWrap(True)
+        lay.addWidget(self._warn_lbl)
+        self._error_lbl = _lbl("", 7, color=C.RED, align=Qt.AlignmentFlag.AlignCenter)
+        self._error_lbl.setWordWrap(True)
+        lay.addWidget(self._error_lbl)
+
+        lay.addSpacing(2)
+        btn_row = QHBoxLayout(); btn_row.setSpacing(8)
+        apply_btn = QPushButton("▸  SAVE & APPLY")
+        apply_btn.setFixedHeight(34)
+        apply_btn.setFont(QFont("Courier New", 9, QFont.Weight.Bold))
+        apply_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        apply_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: transparent; color: {C.PRI};
+                border: 1px solid {C.PRI_DIM}; border-radius: 3px;
+            }}
+            QPushButton:hover {{ background: {C.PRI_GHO}; border: 1px solid {C.PRI}; }}
+        """)
+        apply_btn.clicked.connect(self._save)
+        btn_row.addWidget(apply_btn)
+
+        cancel_btn = QPushButton("CANCEL")
+        cancel_btn.setFixedHeight(34)
+        cancel_btn.setFont(QFont("Courier New", 9))
+        cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        cancel_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: transparent; color: {C.TEXT_MED};
+                border: 1px solid {C.BORDER}; border-radius: 3px;
+            }}
+            QPushButton:hover {{ color: {C.TEXT}; border-color: {C.BORDER_B}; }}
+        """)
+        cancel_btn.clicked.connect(self._cancel)
+        btn_row.addWidget(cancel_btn)
+        lay.addLayout(btn_row)
+        lay.addStretch()
+
+    # ── helpers ─────────────────────────────────────────────────────────────
+
+    def _on_sens_changed(self, v: int):
+        self._sens_val.setText(f"{v}%")
+
+    def _el_key_show(self):
+        self._el_key.setEchoMode(
+            QLineEdit.EchoMode.Normal
+            if self._el_key.echoMode() == QLineEdit.EchoMode.Password
+            else QLineEdit.EchoMode.Password
+        )
+
+    def _sync_tts_keys(self):
+        self._el_key_row.setEnabled(self._tts_combo.currentData() == "elevenlabs")
+
+    def _sync_llm_model(self):
+        """Load the selected default provider's saved model into the field."""
+        pname = self._llm_default_combo.currentData()
+        try:
+            model = self._provider_config.get_provider_config(pname).get("model", "")
+        except Exception:
+            model = ""
+        self._model_input.setText(model or "")
+
+    def _select_theme(self, key: str):
+        """Mark a theme dot as selected (applied only on SAVE & APPLY)."""
+        from config.themes import THEMES as _THEMES
+        if key not in _THEMES:
+            return
+        self._sel_theme = key
+        for k, btn in self._theme_btns.items():
+            tv = _THEMES.get(k)
+            if tv is None:
+                continue
+            bcol = "#ffffff" if k == key else tv.border
+            btn.setStyleSheet(f"""
+                QPushButton {{
+                    background: {tv.primary}; border: 2px solid {bcol};
+                    border-radius: 14px;
+                }}
+                QPushButton:hover {{ border-color: {tv.text}; }}
+            """)
+        self._theme_name_lbl.setText(_THEMES[key].label)
+
+    def _news_move(self, delta: int):
+        row = self._news_list.currentRow()
+        if row < 0:
+            return
+        nxt = row + delta
+        if nxt < 0 or nxt >= self._news_list.count():
+            return
+        item = self._news_list.takeItem(row)
+        self._news_list.insertItem(nxt, item)
+        self._news_list.setCurrentRow(nxt)
+
+    def _news_up(self):
+        self._news_move(-1)
+
+    def _news_down(self):
+        self._news_move(1)
+
+    def _news_reset(self):
+        self._news_list.clear()
+        for s in self._news_defaults:
+            self._news_list.addItem(s)
+
+    def _cancel(self):
+        self.hide()
+
+    def _resolved_key(self, pname: str) -> str:
+        """Resolved API key for *pname* (env override → providers.json → api_keys.json)."""
+        try:
+            return (self._provider_config.get_provider_config(pname).get("api_key") or "").strip()
+        except Exception:
+            return ""
+
+    def _validate(self) -> tuple[str | None, str | None]:
+        err = None
+        if not self._wake_input.text().strip():
+            err = "Wake word cannot be empty."
+        elif not self._voice_input.text().strip():
+            err = "TTS voice cannot be empty."
+        elif not self._model_input.text().strip():
+            err = "The default LLM provider needs a model name."
+        elif self._news_list.count() == 0:
+            err = "At least one news source is required."
+        else:
+            c = self._color_input.text().strip().lower()
+            ok = c.startswith("#") and len(c) == 7
+            if ok:
+                try:
+                    int(c[1:], 16)
+                except ValueError:
+                    ok = False
+            if not ok:
+                err = "Accent color must be a #RRGGBB hex value."
+
+        warn = None
+        if err is None:
+            default = self._llm_default_combo.currentData()
+            if not self._resolved_key(default):
+                warn = (f"⚠ '{default}' has no API key — LLM calls will fail "
+                        "until one is stored below.")
+        return err, warn
+
+    def _save(self):
+        err, warn = self._validate()
+        if err:
+            self._error_lbl.setText(f"✗ {err}")
+            self._warn_lbl.setText("")
+            return
+        self._error_lbl.setText("")
+        self._warn_lbl.setText(warn or "")
+
+        cfg = self._config
+        color = self._color_input.text().strip().lower()
+        theme = self._sel_theme or self._initial_theme
+        cfg.update(
+            wake_word_enabled=self._wake_cb.isChecked(),
+            wake_word=self._wake_input.text().strip().lower(),
+            wake_sensitivity=self._sens_slider.value() / 100.0,
+            barge_in_enabled=self._barge_cb.isChecked(),
+            barge_in_debounce_ms=self._debounce_spin.value(),
+            tts_engine=self._tts_combo.currentData(),
+            tts_voice=self._voice_input.text().strip(),
+            tts_speed=self._speed_spin.value(),
+            ui_color=color,
+            theme=theme,
+            allow_degraded_start=self._degraded_cb.isChecked(),
+            news_sources=[self._news_list.item(i).text()
+                          for i in range(self._news_list.count())],
+        )
+
+        # Provider routing + model live in config/providers.json.  AIRouter
+        # re-reads task_routing/priority_order/provider config on EVERY call,
+        # so these changes apply to running subsystems without a restart.
+        try:
+            pc = self._provider_config
+            default = self._llm_default_combo.currentData()
+            fallback = self._llm_fallback_combo.currentData() or ""
+            pc.set_default_provider(default)
+            pc.set_fallback_provider(fallback or None)
+            pc.set_task_routing({k: default for k in pc.get_task_routing()})
+            rest = [p for p in pc.get_priority_order() if p not in (default, fallback)]
+            pc.set_priority_order([default] + ([fallback] if fallback else []) + rest)
+            pc.update_provider(default, {
+                "model": self._model_input.text().strip(),
+                "enabled": True,
+            })
+        except Exception as e:
+            logger.warning("Could not apply LLM provider routing: %s", e)
+
+        try:
+            from memory.config_manager import save_provider_api_key
+            save_provider_api_key("elevenlabs", self._el_key.text().strip())
+        except Exception as e:
+            logger.warning("Could not save ElevenLabs API key: %s", e)
+
+        # Apply appearance (theme then accent) and repaint every widget live.
+        try:
+            old = current_palette()
+            from config.themes import theme_manager as _tm
+            if self._sel_theme:
+                _tm.apply(self._sel_theme)
+            if color and color.lower() != current_palette().get("PRI", "").lower():
+                apply_ui_accent(color)
+            if old != current_palette():
+                retheme_all_widgets(old, current_palette())
+            hud = self.window().findChild(HudCanvas)
+            if hud is not None:
+                hud.update()
+        except Exception as e:
+            logger.warning("Could not apply appearance: %s", e)
+
+        _mirror_runtime_config(cfg)
+        self.applied.emit()
+        self.hide()
+
+
 class ClipboardPanel(QWidget):
     """Floating panel shown when text is copied — offers quick Jarvis actions."""
 
@@ -3485,6 +4255,12 @@ class MainWindow(QMainWindow):
     _cam_frame_sig  = pyqtSignal(bytes)      # live camera frame → HUD area
     _clipboard_sig  = pyqtSignal(str)        # clipboard text changed (thread-safe)
     _customize_sig  = pyqtSignal()           # thread-safe: open in-app settings overlay
+    _settings_sig   = pyqtSignal()           # thread-safe: open HUD settings overlay
+    _ptt_sig        = pyqtSignal(str, object)  # thread-safe: (re)bind push-to-talk key
+    _amp_sig        = pyqtSignal(float)        # thread-safe: normalized 0..1 voice amplitude → HUD
+    _gesture_flash_sig = pyqtSignal(str)       # thread-safe: HUD confirmation flash
+    _toggle_mute_sig   = pyqtSignal()          # thread-safe: gesture-path mute toggle
+    _view_cycle_sig    = pyqtSignal(int)       # thread-safe: cycle HUD core view (±1)
 
     def __init__(self, face_path: str):
         super().__init__()
@@ -3517,11 +4293,17 @@ class MainWindow(QMainWindow):
         self.on_text_command   = None
         self.on_remote_clicked = None   # callable: () -> (url, key) | None
         self.on_interrupt      = None   # callable: () -> None — stop JARVIS mid-speech
+        self.on_push_to_talk   = None   # callable: () -> None — start a local listening turn
+        self.on_gesture_action = None   # callable: (action_id, data) -> note str (gesture dispatch)
+        self._ptt_shortcut     = None
         self._muted            = False
         self._current_file: str | None = None
         self._remote_overlay: RemoteKeyOverlay | None = None
         self._customize_overlay: CustomizeOverlay | None = None
         self._customize_open_evt: threading.Event | None = None
+        self._settings_overlay: SettingsOverlay | None = None
+        self._settings_open_evt: threading.Event | None = None
+        self._app_config = None   # shared AppConfig instance, attached by JarvisLive
         self.on_close: callable | None = None
 
 
@@ -3640,7 +4422,13 @@ class MainWindow(QMainWindow):
         self._cam_stream_sig.connect(self._on_cam_stream)
         self._cam_frame_sig.connect(self._on_cam_frame)
         self._customize_sig.connect(self._open_customize_from_tool)
+        self._settings_sig.connect(self._open_settings_from_tool)
         self._clipboard_sig.connect(self._show_clipboard_panel)
+        self._ptt_sig.connect(self._apply_push_to_talk_key)
+        self._amp_sig.connect(self.hud.set_amplitude)
+        self._gesture_flash_sig.connect(self._on_gesture_flash)
+        self._toggle_mute_sig.connect(self._toggle_mute)
+        self._view_cycle_sig.connect(self._cycle_hud_view)
         self._cam_stop = threading.Event()
 
         # Camera preview overlay (child of central widget, positioned in resizeEvent)
@@ -3662,10 +4450,16 @@ class MainWindow(QMainWindow):
         sc_full.activated.connect(self._toggle_fullscreen)
         sc_intr = QShortcut(QKeySequence("Escape"), self)
         sc_intr.activated.connect(self._do_interrupt)
+        sc_sett = QShortcut(QKeySequence("F12"), self)
+        sc_sett.activated.connect(self._open_settings)
+
+        # Push-to-talk — key is (re)wired from config by JarvisLive.
+        self.set_push_to_talk_key("F9", None)
 
         # ── Gesture controller (lazy init, disabled if deps missing) ─────────
         self._gesture: "GestureController | None" = None
         self._gesture_active = False
+        self._gesture_actions: "GestureActionMapper | None" = None
 
     def closeEvent(self, event):
         if self.on_close:
@@ -3687,31 +4481,83 @@ class MainWindow(QMainWindow):
             self._log.append_log(f"ERR: Gesture init — {e}")
             return
 
+        try:
+            from core.vision.gesture_actions import (
+                GestureActionMapper, dispatch_action,
+            )
+            self._gesture_actions = GestureActionMapper()
+        except Exception as e:
+            self._log.append_log(f"ERR: Gesture action mapper init — {e}")
+            self._gesture_actions = None
+
         def _on_frame(img_bytes: bytes):
             self._cam_frame_sig.emit(img_bytes)
 
         def _on_gesture(gesture, data):
-            x, y = data.get("x", 0), data.get("y", 0)
-            if gesture.name == "PINCH":
-                self._log.append_log("SYS: Gesture PINCH detected")
-                if self.on_text_command:
-                    threading.Thread(
-                        target=self.on_text_command,
-                        args=("[GESTURE] User pointed at screen — respond briefly",),
-                        daemon=True,
-                    ).start()
-            elif gesture.name == "GRAB":
-                self._log.append_log("SYS: Gesture GRAB detected")
-            elif gesture.name == "SWIPE_R":
-                self._log.append_log("SYS: Gesture SWIPE RIGHT detected")
-            elif gesture.name == "SWIPE_L":
-                self._log.append_log("SYS: Gesture SWIPE LEFT detected")
-            elif gesture.name == "SPREAD":
-                self._log.append_log("SYS: Gesture SPREAD detected")
+            mapper = self._gesture_actions
+            if mapper is None:
+                return
+            try:
+                result = mapper.handle(gesture, data or {})
+            except Exception as e:
+                self._log_sig.emit(f"ERR: Gesture handling failed — {e}")
+                return
+            if result is None:
+                return
+
+            gname = result.data.get("gesture", "")
+            action = result.data.get("action", "")
+            self._log_sig.emit(f"SYS: Gesture {gname.upper()} → {action}")
+
+            # Execute via the same SkillResult router pattern used by the
+            # intent pipeline; main.py supplies the real deps when wired.
+            note = ""
+            if self.on_gesture_action is not None:
+                try:
+                    note = self.on_gesture_action(action, result.data) or ""
+                except Exception as e:
+                    self._log_sig.emit(f"ERR: Gesture action '{action}' failed — {e}")
+            else:
+                note = dispatch_action(action, self._local_gesture_deps(), result.data)
+
+            flash = note or result.data.get("hud_text") or action.upper()
+            if flash:
+                self._gesture_flash_sig.emit(flash)
 
         gc.on_frame = _on_frame
         gc.on_gesture = _on_gesture
         self._gesture = gc
+
+    def _local_gesture_deps(self) -> dict:
+        """Fallback gesture deps (no StateMachine wired): UI-local actions only."""
+        return {
+            "toggle_mute": lambda: self._toggle_mute_sig.emit(),
+            "cycle_view":  lambda d: self._view_cycle_sig.emit(int(d)),
+            "open_settings": self._open_settings,
+            "log":         lambda t: self._log_sig.emit(t),
+        }
+
+    def _on_gesture_flash(self, text: str):
+        """Slot — brief HUD confirmation flash (gesture feedback, main thread)."""
+        self.hud.flash(text)
+
+    def _cycle_hud_view(self, direction: int):
+        """Slot — cycle the HUD core visual style (a.k.a. dashboard view)."""
+        styles = [
+            "particle_sphere", "digital_globe", "neural_burst", "synaptic_bloom",
+            "orbital_rings", "wireframe_lattice", "pulse_grid", "global_track",
+            "aurora_veil", "starfield_vortex", "leaf_bloom", "silk_ribbon",
+            "hex_swarm", "waveform_orb",
+        ]
+        current = getattr(C, "CORE_STYLE", "particle_sphere")
+        try:
+            idx = styles.index(current)
+        except ValueError:
+            idx = 0
+        nxt = styles[(idx + (1 if direction > 0 else -1)) % len(styles)]
+        setattr(C, "CORE_STYLE", nxt)
+        self.hud.update()
+        self._log.append_log(f"SYS: HUD view → {nxt}")
 
     def _toggle_gesture_mode(self):
         self._init_gesture()
@@ -4690,6 +5536,13 @@ class MainWindow(QMainWindow):
         cust_btn.clicked.connect(self._open_customize)
         lay.addWidget(cust_btn)
 
+        set_btn = QPushButton("☰  HUD SETTINGS")
+        set_btn.setFixedHeight(26)
+        set_btn.setFont(QFont("Courier New", 7))
+        set_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        set_btn.setStyleSheet(_BTN_STYLE_DIM)
+        set_btn.clicked.connect(self._open_settings)
+        lay.addWidget(set_btn)
 
 
         self._brief_btn = QPushButton()
@@ -5095,6 +5948,68 @@ class MainWindow(QMainWindow):
             evt.shown = shown
             evt.set()
 
+    # ── HUD Settings panel ──────────────────────────────────────────────────
+
+    def attach_config(self, cfg):
+        """Share the runtime AppConfig instance (attached by JarvisLive) so the
+        settings panel edits the SAME object the voice/LLM pipeline uses."""
+        self._app_config = cfg
+
+    def _open_settings(self):
+        cfg = self._app_config
+        if cfg is None:
+            from core.config import AppConfig
+            cfg = AppConfig.load()
+        if self._settings_overlay:
+            self._settings_overlay.hide()
+        cw = self.centralWidget()
+        ov = SettingsOverlay(cfg, parent=cw)
+        ow, oh = SettingsOverlay._OW, SettingsOverlay._OH
+        oh = min(oh, cw.height() - 16)
+        screen_w = QApplication.primaryScreen().availableGeometry().width()
+        ow = min(ow, max(360, int(screen_w * 0.9)))
+        ov.setGeometry(
+            (cw.width()  - ow) // 2,
+            (cw.height() - oh) // 2,
+            ow, oh,
+        )
+        ov.applied.connect(self._on_settings_applied)
+
+        # ── Gentle fade-in (200ms, ease-out) instead of an instant pop-in ────
+        _fx = QGraphicsOpacityEffect(ov)
+        ov.setGraphicsEffect(_fx)
+        _fx.setOpacity(0.0)
+        ov.show()
+        _anim = QPropertyAnimation(_fx, b"opacity", ov)
+        _anim.setDuration(200)
+        _anim.setStartValue(0.0)
+        _anim.setEndValue(1.0)
+        _anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        _anim.start(QPropertyAnimation.DeletionPolicy.DeleteWhenStopped)
+        ov._fade_anim = _anim  # keep a reference alive
+
+        self._settings_overlay = ov
+
+    def _open_settings_from_tool(self):
+        """Main-thread slot invoked via _settings_sig (queued from any thread)."""
+        try:
+            self._open_settings()
+            shown = bool(self._settings_overlay and self._settings_overlay.isVisible())
+        except Exception as e:
+            logger.error("open_hud_settings failed: %s", e)
+            shown = False
+        evt = self._settings_open_evt
+        self._settings_open_evt = None
+        if evt is not None:
+            evt.shown = shown
+            evt.set()
+
+    def _on_settings_applied(self):
+        self._log.append_log(
+            "SYS: HUD settings applied — voice, LLM routing, AI keys, "
+            "appearance & system config updated."
+        )
+
 
 
     def _preview_ui_color(self, hex_color: str):
@@ -5170,6 +6085,34 @@ class MainWindow(QMainWindow):
     def _do_interrupt(self):
         if self.on_interrupt:
             self.on_interrupt()
+
+    def set_push_to_talk_key(self, key: str | None, handler):
+        """Thread-safe: (re)wire the push-to-talk shortcut.  Emits on a signal
+        so the QShortcut is created on the GUI thread."""
+        self._ptt_sig.emit(str(key) if key else "", handler)
+
+    def _apply_push_to_talk_key(self, key: str, handler):
+        self.on_push_to_talk = handler
+        if self._ptt_shortcut is not None:
+            try:
+                self._ptt_shortcut.setParent(None)
+            except Exception:
+                pass
+            self._ptt_shortcut = None
+        if not key:
+            return
+        try:
+            sc = QShortcut(QKeySequence(str(key)), self)
+            sc.activated.connect(self._do_push_to_talk)
+            self._ptt_shortcut = sc
+        except Exception as e:
+            self._log.append_log(f"SYS: Push-to-talk key '{key}' invalid — {e}")
+
+    def _do_push_to_talk(self):
+        # STT capture blocks for the duration of an utterance, so never run it
+        # on the GUI thread.
+        if self.on_push_to_talk:
+            threading.Thread(target=self.on_push_to_talk, daemon=True).start()
 
     def _toggle_mute(self):
         self._muted = not self._muted
@@ -5305,6 +6248,39 @@ class JarvisUI:
         self._win.on_interrupt = cb
 
     @property
+    def on_gesture_action(self):
+        return self._win.on_gesture_action
+
+    @on_gesture_action.setter
+    def on_gesture_action(self, cb):
+        self._win.on_gesture_action = cb
+
+    def flash(self, text: str):
+        """Thread-safe: brief HUD confirmation flash (gesture feedback)."""
+        try:
+            self._win._gesture_flash_sig.emit(str(text))
+        except Exception:
+            pass
+
+    def toggle_mute(self):
+        """Thread-safe: toggle microphone mute (gesture path)."""
+        try:
+            self._win._toggle_mute_sig.emit()
+        except Exception:
+            pass
+
+    def cycle_hud_view(self, direction: int = 1):
+        """Thread-safe: cycle the HUD core view by *direction* (±1)."""
+        try:
+            self._win._view_cycle_sig.emit(int(direction))
+        except Exception:
+            pass
+
+    def set_push_to_talk_key(self, key: str, handler):
+        """Thread-safe: bind the push-to-talk keyboard shortcut to *handler*."""
+        self._win.set_push_to_talk_key(key, handler)
+
+    @property
     def on_close(self):
         return self._win.on_close
 
@@ -5317,6 +6293,14 @@ class JarvisUI:
 
     def set_state(self, state: str):
         self._win._state_sig.emit(state)
+
+    def push_amplitude(self, amp: float):
+        """Thread-safe: push a normalized 0..1 voice amplitude to the HUD
+        (computed in a worker thread; queued to the Qt main thread)."""
+        try:
+            self._win._amp_sig.emit(float(amp))
+        except Exception:
+            pass
 
     def write_log(self, text: str):
         self._win._log_sig.emit(text)
@@ -5338,6 +6322,20 @@ class JarvisUI:
         self._win._customize_sig.emit()
         evt.wait(timeout=timeout)
         return bool(getattr(evt, "shown", False))
+
+    def open_hud_settings(self, timeout: float = 3.0) -> bool:
+        """Thread-safe: open the HUD settings panel (wake word, barge-in, TTS,
+        local LLM) on the main thread. Waits for show confirmation."""
+        evt = threading.Event()
+        evt.shown = False
+        self._win._settings_open_evt = evt
+        self._win._settings_sig.emit()
+        evt.wait(timeout=timeout)
+        return bool(getattr(evt, "shown", False))
+
+    def attach_config(self, cfg):
+        """Share the runtime AppConfig instance with the settings UI."""
+        self._win.attach_config(cfg)
 
     def prompt_reconfig(self):
         """Thread-safe: show the API key setup overlay (e.g. after an auth error)."""
@@ -5413,5 +6411,5 @@ class JarvisUI:
 # If you don't...
 # Future You will hate Present You.
 #
-# total_hours_wasted_here += 1
+# total_hours_wasted_here += 39
 # ================================================================

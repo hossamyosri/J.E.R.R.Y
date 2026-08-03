@@ -13,6 +13,9 @@ from datetime import datetime
 from typing import Callable
 
 from core.events import EventBus
+from core.logging_setup import get_logger
+
+logger = get_logger(__name__)
 
 
 @dataclass
@@ -55,8 +58,14 @@ class ConversationHistory:
         with self._lock:
             msg = Message(role=role, content=content)
             self._messages.append(msg)
+            trimmed = False
             if len(self._messages) > self._max_turns:
                 self._messages = self._messages[-self._max_turns:]
+                trimmed = True
+        logger.debug(
+            "Message added to history",
+            context={"role": role, "length": len(content), "trimmed": trimmed},
+        )
         self._bus.emit("history:new_message", {"role": role, "content": content})
 
     def add_user(self, content: str):

@@ -80,15 +80,40 @@ def _compress_silence(
     return np.concatenate(out) if out else arr
 
 
-def _play_np(samples, sample_rate: int) -> None:
+def _write_interruptible(
+    samples,
+    sample_rate: int,
+    stop_event=None,
+    chunk_seconds: float = 0.15,
+) -> None:
+    """Play audio, aborting as soon as *stop_event* is set (checked between
+    ~150 ms chunks).  Without a stop_event this is exactly the old
+    ``sd.play`` + ``sd.wait`` behaviour."""
+    arr = np.ascontiguousarray(_to_numpy(samples), dtype=np.float32)
+    if stop_event is None:
+        sd.play(arr, sample_rate)
+        sd.wait()
+        return
+    if arr.ndim == 2:
+        channels = arr.shape[1]
+    else:
+        channels = 1
+    chunk = max(1, int(sample_rate * chunk_seconds))
+    with sd.OutputStream(samplerate=sample_rate, channels=channels, dtype="float32") as stream:
+        for i in range(0, len(arr), chunk):
+            if stop_event.is_set():
+                break
+            stream.write(arr[i:i + chunk])
+
+
+def _play_np(samples, sample_rate: int, stop_event=None) -> None:
     """Play float32 mono (or stereo) audio via sounddevice.
     Accepts numpy arrays or PyTorch tensors.
     """
-    sd.play(_to_numpy(samples), sample_rate)
-    sd.wait()
+    _write_interruptible(samples, sample_rate, stop_event)
 
 
-def _play_audio_bytes(audio_bytes: bytes) -> None:
+def _play_audio_bytes(audio_bytes: bytes, stop_event=None) -> None:
     """Decode MP3/WAV/OGG bytes and play via sounddevice (uses miniaudio)."""
     import miniaudio
     decoded = miniaudio.decode(
@@ -97,8 +122,7 @@ def _play_audio_bytes(audio_bytes: bytes) -> None:
         nchannels=1,
     )
     samples = np.array(decoded.samples, dtype=np.float32)
-    sd.play(samples, decoded.sample_rate)
-    sd.wait()
+    _write_interruptible(samples, decoded.sample_rate, stop_event)
 
 
 # ---------------------------------------------------------------------------
@@ -111,14 +135,14 @@ class EdgeTTSEngine:
     def __init__(self, voice: str = "en-US-GuyNeural"):
         self.voice = voice
 
-    def speak(self, text: str) -> None:
+    def speak(self, text: str, stop_event=None) -> None:
         loop = asyncio.new_event_loop()
         try:
             audio_bytes = loop.run_until_complete(self._synth(text))
         finally:
             loop.close()
-        if audio_bytes:
-            _play_audio_bytes(audio_bytes)
+        if audio_bytes and not (stop_event is not None and stop_event.is_set()):
+            _play_audio_bytes(audio_bytes, stop_event)
 
     async def _synth(self, text: str) -> bytes:
         import edge_tts
@@ -310,7 +334,7 @@ class KokoroTTSEngine:
         except Exception as e:
             logger.warning("Kokoro warmup warning: %s", e)
 
-    def speak(self, text: str) -> None:
+    def speak(self, text: str, stop_event=None) -> None:
         with self._lock:
             if self._pipeline is None:
                 self._init()
@@ -321,12 +345,17 @@ class KokoroTTSEngine:
         # With a producer/consumer pair, chunk N+1 synthesises WHILE chunk N
         # plays, cutting perceived latency by the playback duration of all but
         # the last chunk (typically 1-3 s on multi-sentence responses).
+        # Both threads honour *stop_event* so a barge-in aborts synthesis AND
+        # playback; the player drains the queue afterwards so the synth thread
+        # can never deadlock on a full queue.
         audio_q: "_queue.Queue[np.ndarray | None]" = _queue.Queue(maxsize=4)
         synth_error: list[Exception] = []
 
         def _synth():
             try:
                 for _, _, audio in self._pipeline(text, voice=self.voice, speed=self.speed):
+                    if stop_event is not None and stop_event.is_set():
+                        break
                     if audio is not None:
                         arr = _to_numpy(audio)
                         arr = _compress_silence(arr)
@@ -345,7 +374,9 @@ class KokoroTTSEngine:
             arr = audio_q.get()
             if arr is None:
                 break
-            _play_np(arr, 24000)
+            if stop_event is not None and stop_event.is_set():
+                continue  # drain so the synth thread can finish and exit
+            _play_np(arr, 24000, stop_event)
 
         synth_thread.join()
 
@@ -360,7 +391,7 @@ class ElevenLabsTTSEngine:
         self.api_key  = api_key
         self.voice_id = voice_id
 
-    def speak(self, text: str) -> None:
+    def speak(self, text: str, stop_event=None) -> None:
         import requests
         headers = {
             "xi-api-key":   self.api_key,
@@ -376,7 +407,8 @@ class ElevenLabsTTSEngine:
             json=payload, headers=headers, timeout=30,
         )
         resp.raise_for_status()
-        _play_audio_bytes(resp.content)
+        if not (stop_event is not None and stop_event.is_set()):
+            _play_audio_bytes(resp.content, stop_event)
 
 
 # ---------------------------------------------------------------------------
@@ -393,6 +425,7 @@ class TTSPlayer:
         self._engine  = engine
         self._playing = False
         self._lock    = threading.Lock()
+        self._stop_event = threading.Event()
 
     @property
     def is_playing(self) -> bool:
@@ -405,12 +438,13 @@ class TTSPlayer:
         on_done:  Optional[Callable] = None,
     ) -> None:
         """Synthesise and play text. BLOCKING – call from a dedicated thread."""
+        self._stop_event.clear()
         try:
             with self._lock:
                 self._playing = True
             if on_start:
                 on_start()
-            self._engine.speak(text)
+            self._engine.speak(text, stop_event=self._stop_event)
         except Exception as e:
             logger.error("Error: %s", e)
         finally:
@@ -420,7 +454,12 @@ class TTSPlayer:
                 on_done()
 
     def stop(self) -> None:
-        sd.stop()
+        """Interrupt any in-flight speak().
+
+        Unlike a blanket ``sd.stop()`` (which would also kill the microphone
+        streams), this only raises the per-play stop event; each engine's
+        playback loop aborts at the next chunk boundary (~150 ms)."""
+        self._stop_event.set()
         with self._lock:
             self._playing = False
 
