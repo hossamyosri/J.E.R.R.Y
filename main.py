@@ -21,7 +21,7 @@
 # If it breaks...
 # Welcome to the club.
 #
-# debugging_hours_lost += 49
+# debugging_hours_lost += 51
 # ================================================================
 
 
@@ -1254,17 +1254,12 @@ class JarvisLive:
             save_session_summary(convo[:500], "en")
 
     def _force_exit(self) -> None:
-        """Last-resort hard shutdown: quit the Qt app, then os._exit(0) so the
-        process never hangs after a shutdown request. Called from a daemon timer
-        only when the normal TaskGroup-cancel path fails to complete in time."""
+        """Last-resort hard shutdown: os._exit(0) from this daemon timer thread.
+        Deliberately does NOT call QApplication.quit() here — on Windows/PyQt6,
+        quit() from a non-GUI thread deadlocks (it posts to the GUI thread and
+        blocks), wedging the whole process. Called from a daemon timer only when
+        the normal TaskGroup-cancel path fails to complete in time."""
         logger.error("Force-exiting JARVIS (normal shutdown path stalled).")
-        try:
-            from PyQt6.QtWidgets import QApplication
-            app = QApplication.instance()
-            if app is not None:
-                app.quit()
-        except Exception as e:
-            logger.error("QApplication.quit() failed: %s", e)
         try:
             os._exit(0)
         except Exception:
@@ -1471,12 +1466,18 @@ class JarvisLive:
 
                         # ── Critical tasks (audio / recv / send — if one dies, session is dead) ──
                         async with asyncio.TaskGroup() as tg:
-                            tg.create_task(self._send_realtime())
-                            tg.create_task(self._listen_audio())
-                            tg.create_task(self._receive_audio())
-                            tg.create_task(self._play_audio())
+                            # Keep every task created in this group so the shutdown watchdog
+                            # can cancel the sibling tasks directly.  Raising CancelledError
+                            # from one child does NOT cancel the others (TaskGroup treats a
+                            # cancelled child as non-fatal and never aborts the group), so we
+                            # cancel each task explicitly instead.
+                            _group_tasks: list[asyncio.Task] = []
+                            _group_tasks.append(tg.create_task(self._send_realtime()))
+                            _group_tasks.append(tg.create_task(self._listen_audio()))
+                            _group_tasks.append(tg.create_task(self._receive_audio()))
+                            _group_tasks.append(tg.create_task(self._play_audio()))
                             if self._dashboard:
-                                tg.create_task(self._relay_phone_audio())
+                                _group_tasks.append(tg.create_task(self._relay_phone_audio()))
 
                             # ── EventBus drain ──
                             async def _drain_buses():
@@ -1485,9 +1486,9 @@ class JarvisLive:
                                     self.pipeline.bus.drain()
                                     self.history.bus.drain()
                                     await asyncio.sleep(0.05)
-                            tg.create_task(_drain_buses())
+                            _group_tasks.append(tg.create_task(_drain_buses()))
 
-                            # ── Shutdown watchdog — breaks TaskGroup when exit requested ──
+                            # ── Shutdown watchdog — cancels the group's tasks when exit is requested ──
                             async def _exit_watchdog():
                                 self._shutdown_watchdog_active = True
                                 try:
@@ -1495,8 +1496,14 @@ class JarvisLive:
                                         await asyncio.sleep(0.3)
                                 finally:
                                     self._shutdown_watchdog_active = False
-                                raise asyncio.CancelledError("Shutdown requested")
-                            tg.create_task(_exit_watchdog())
+                                # Cancel each sibling task directly, then return normally.
+                                # The TaskGroup sees the cancelled siblings via their own
+                                # CancelledError propagation and exits __aexit__ cleanly.
+                                _current = asyncio.current_task()
+                                for _t in _group_tasks:
+                                    if _t is not _current and not _t.done():
+                                        _t.cancel()
+                            _group_tasks.append(tg.create_task(_exit_watchdog()))
 
                         # ── Resilient background tasks (auto-restart on crash) ──
                         _resilient_tasks = {
@@ -1522,7 +1529,7 @@ class JarvisLive:
 
                         if not self._briefing_sent and get_brief_enabled():
                             self._briefing_sent = True
-                            tg.create_task(self._send_startup_briefing())
+                            asyncio.create_task(self._send_startup_briefing())
 
                 except KeyboardInterrupt:
                     raise

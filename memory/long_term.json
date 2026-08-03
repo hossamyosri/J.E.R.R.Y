@@ -1,8 +1,8 @@
 {
   "identity": {
     "language": {
-      "value": "Arabic",
-      "updated": "2026-08-02"
+      "value": "English",
+      "updated": "2026-08-03"
     },
     "full_name": {
       "value": "Hossam",
@@ -27,5 +27,11 @@
   },
   "wishes": {},
   "notes": {},
-  "sessions": []
+  "sessions": [
+    {
+      "date": "2026-08-03",
+      "summary": "User: مرحبا جريمه\nJ.E.R.R.Y: أهلا بك يا حسام، كيف يمكنني مساعدتك اليوم؟\nUser: Why you reach you? What?\nJ.E.R.R.Y: I am unable to understand the request, sir. Could you please clarify?\nUser: why who are you\nJ.E.R.R.Y: I am J.E.R.R.Y., your professional and efficient assistant, sir",
+      "language": "en"
+    }
+  ]
 }
