@@ -16,6 +16,7 @@ from core.health_check import (
     check_llm_endpoint,
     check_microphone,
     check_tts,
+    check_wake_word,
     critical_failures,
     print_startup_summary,
     run_startup_diagnostics,
@@ -372,6 +373,41 @@ class TestCheckTts:
         cfg.tts_engine = "kokoro"
         r = check_tts(cfg)
         assert r.passed is True
+
+
+class TestCheckWakeWord:
+    def test_disabled_wake_word_passes(self):
+        cfg = AppConfig()
+        cfg.wake_word_enabled = False
+        r = check_wake_word(cfg)
+        assert r.passed is True
+        assert r.is_critical is False
+
+    def test_unknown_word_reports_resolution_instruction(self):
+        cfg = AppConfig()
+        cfg.wake_word_enabled = True
+        cfg.wake_word = "hi"
+        r = check_wake_word(cfg)
+        assert r.passed is False
+        assert r.is_critical is False
+        assert "models/wake_word" in r.message
+        assert "CUSTOM_WAKE_MODEL.md" in r.message
+
+    def test_resolvable_word_passes(self, monkeypatch):
+        # check_wake_word imports the resolver lazily, so patch it in its
+        # source module rather than on core.health_check.
+        import core.voice.wake_word as ww
+        monkeypatch.setattr(
+            ww, "resolve_wake_word_models",
+            lambda words, custom_search_dirs=None: (["hey_jarvis"], [], []),
+        )
+        monkeypatch.setitem(sys.modules, "core.voice.wake_word", ww)
+        cfg = AppConfig()
+        cfg.wake_word_enabled = True
+        cfg.wake_word = "hey jarvis"
+        r = check_wake_word(cfg)
+        assert r.passed is True
+        assert "hey_jarvis" in r.message
 
 
 class TestRunStartupDiagnostics:

@@ -3422,7 +3422,7 @@ class SettingsOverlay(QWidget):
         _wf.setSpacing(6)
 
         self._wake_input = QLineEdit(self._config.get_wake_word())
-        self._wake_input.setPlaceholderText("e.g.  mark   or   hey jarvis")
+        self._wake_input.setPlaceholderText("e.g.  mark, computer, hey jarvis")
         self._wake_input.setFont(QFont("Courier New", 10))
         self._wake_input.setFixedHeight(30)
         self._wake_input.setStyleSheet(_fs)
@@ -3704,6 +3704,74 @@ class SettingsOverlay(QWidget):
         _news_row.addLayout(_btn_col)
         lay.addLayout(_news_row)
 
+        # ── Virtual mouse & keyboard ────────────────────────────────────────
+        lay.addSpacing(4)
+        lay.addWidget(_sec_header("VIRTUAL MOUSE & KEYBOARD"))
+        self._vm_cb = _checkbox()
+        self._vm_cb.setText("ENABLE HAND-TRACKING VIRTUAL MOUSE")
+        self._vm_cb.setChecked(bool(getattr(self._config, "virtual_mouse_enabled", False)))
+        lay.addWidget(self._vm_cb)
+        _vm_note = _lbl("Opt-in: hold a fist 1.5s to enter/exit mouse mode; "
+                        "pinch = click, two fingers = scroll. Disabled by default.",
+                        6, color=C.TEXT_DIM)
+        _vm_note.setWordWrap(True)
+        lay.addWidget(_vm_note)
+
+        _vm_row1 = QHBoxLayout(); _vm_row1.setSpacing(6)
+        _vm_row1.addWidget(_lbl("KEY SELECT", 7, color=C.TEXT_DIM,
+                                align=Qt.AlignmentFlag.AlignLeft))
+        _vm_row1.addStretch()
+        self._vm_select_combo = _combo()
+        self._vm_select_combo.addItem("Dwell (hover)", "dwell")
+        self._vm_select_combo.addItem("Pinch click", "pinch")
+        _vm_smethod = str(getattr(self._config, "vm_select", "dwell") or "dwell").lower()
+        _vidx = self._vm_select_combo.findData("dwell" if _vm_smethod != "pinch" else "pinch")
+        self._vm_select_combo.setCurrentIndex(max(0, _vidx))
+        _vm_row1.addWidget(self._vm_select_combo)
+        lay.addLayout(_vm_row1)
+
+        _vm_row2 = QHBoxLayout(); _vm_row2.setSpacing(6)
+        _vm_row2.addWidget(_lbl("DWELL TIME", 7, color=C.TEXT_DIM,
+                                align=Qt.AlignmentFlag.AlignLeft))
+        _vm_row2.addStretch()
+        self._vm_dwell_spin = QSpinBox()
+        self._vm_dwell_spin.setRange(100, 4000)
+        self._vm_dwell_spin.setSingleStep(50)
+        self._vm_dwell_spin.setSuffix(" ms")
+        self._vm_dwell_spin.setValue(int(getattr(self._config, "vm_dwell_ms", 500) or 500))
+        self._vm_dwell_spin.setFont(QFont("Courier New", 9))
+        self._vm_dwell_spin.setFixedWidth(110)
+        self._vm_dwell_spin.setStyleSheet(f"""
+            QSpinBox {{
+                background: #000d12; color: {C.TEXT};
+                border: 1px solid {C.BORDER}; border-radius: 3px; padding: 3px 6px;
+            }}
+            QSpinBox:focus {{ border: 1px solid {C.PRI}; }}
+        """)
+        _vm_row2.addWidget(self._vm_dwell_spin)
+        lay.addLayout(_vm_row2)
+
+        _vm_row3 = QHBoxLayout(); _vm_row3.setSpacing(6)
+        _vm_row3.addWidget(_lbl("SMOOTHING", 7, color=C.TEXT_DIM,
+                                align=Qt.AlignmentFlag.AlignLeft))
+        _vm_row3.addStretch()
+        self._vm_smooth_spin = QDoubleSpinBox()
+        self._vm_smooth_spin.setRange(0.05, 0.8)
+        self._vm_smooth_spin.setSingleStep(0.05)
+        self._vm_smooth_spin.setDecimals(2)
+        self._vm_smooth_spin.setValue(float(getattr(self._config, "vm_smoothing", 0.2) or 0.2))
+        self._vm_smooth_spin.setFont(QFont("Courier New", 9))
+        self._vm_smooth_spin.setFixedWidth(110)
+        self._vm_smooth_spin.setStyleSheet(f"""
+            QDoubleSpinBox {{
+                background: #000d12; color: {C.TEXT};
+                border: 1px solid {C.BORDER}; border-radius: 3px; padding: 3px 6px;
+            }}
+            QDoubleSpinBox:focus {{ border: 1px solid {C.PRI}; }}
+        """)
+        _vm_row3.addWidget(self._vm_smooth_spin)
+        lay.addLayout(_vm_row3)
+
         # Pre-fill the masked ElevenLabs key field from the legacy store.
         try:
             from memory.config_manager import load_api_keys
@@ -3883,6 +3951,10 @@ class SettingsOverlay(QWidget):
             allow_degraded_start=self._degraded_cb.isChecked(),
             news_sources=[self._news_list.item(i).text()
                           for i in range(self._news_list.count())],
+            virtual_mouse_enabled=self._vm_cb.isChecked(),
+            vm_select=self._vm_select_combo.currentData(),
+            vm_dwell_ms=self._vm_dwell_spin.value(),
+            vm_smoothing=float(self._vm_smooth_spin.value()),
         )
 
         # Provider routing + model live in config/providers.json.  AIRouter
@@ -3929,6 +4001,249 @@ class SettingsOverlay(QWidget):
         _mirror_runtime_config(cfg)
         self.applied.emit()
         self.hide()
+
+
+class VirtualKeyboardOverlay(QWidget):
+    """Floating on-screen QWERTY overlay for the virtual mouse.
+
+    Pure display widget: it renders the shared ``KEYBOARD_ROWS`` grid and
+    highlights the key the virtual cursor is hovering over.  Key selection
+    (dwell or pinch) and the actual OS keystrokes are owned by
+    ``core.vision.virtual_mouse.VirtualMachine`` — the overlay never types
+    itself, so it stays focus-free (``WindowDoesNotAcceptFocus``) and text
+    goes to whatever app has OS focus.
+    """
+
+    _OW, _OH = 520, 300
+
+    def __init__(self, parent=None):
+        from core.vision.virtual_mouse import KEYBOARD_ROWS
+        self._rows = KEYBOARD_ROWS
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+            | Qt.WindowType.Tool
+        )
+        self.setStyleSheet(f"""
+            VirtualKeyboardOverlay {{
+                background: rgba(0, 6, 10, 245);
+                border: 1px solid {C.BORDER_B};
+                border-radius: 6px;
+            }}
+        """)
+        self._keys: dict[str, QLabel] = {}
+        self._build()
+        self.set_hovered_key(None)
+
+    def _build(self):
+        _root = QVBoxLayout(self)
+        _root.setContentsMargins(12, 10, 12, 12)
+        _root.setSpacing(6)
+
+        _title = QLabel("⌨ VIRTUAL KEYBOARD — hover to type")
+        _title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        _title.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
+        _title.setStyleSheet(f"color: {C.PRI}; background: transparent;")
+        _root.addWidget(_title)
+
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setSpacing(4)
+        for r, row in enumerate(self._rows):
+            for c, label in enumerate(row):
+                grid.addWidget(self._key_label(label), r, c)
+        _root.addLayout(grid)
+
+        _hint = QLabel("pinch = click · two fingers = scroll · fist = exit")
+        _hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        _hint.setFont(QFont("Courier New", 7))
+        _hint.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
+        _root.addWidget(_hint)
+
+    def _key_label(self, label: str) -> QLabel:
+        _disp = {
+            "SPACE": "␣", "ENTER": "↵", "BACK": "⌫", "SHIFT": "⇧",
+        }.get(label, label.upper())
+        lbl = QLabel(_disp)
+        lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lbl.setFont(QFont("Courier New", 11, QFont.Weight.Bold))
+        lbl.setMinimumSize(44, 42)
+        lbl.setStyleSheet(self._key_style(False))
+        self._keys[label] = lbl
+        return lbl
+
+    def _key_style(self, hovered: bool) -> str:
+        if hovered:
+            return f"""
+                QLabel {{
+                    color: #000d12; background: {C.PRI};
+                    border: 1px solid {C.PRI}; border-radius: 4px;
+                }}
+            """
+        return f"""
+            QLabel {{
+                color: {C.TEXT}; background: #000d12;
+                border: 1px solid {C.BORDER}; border-radius: 4px;
+            }}
+        """
+
+    def set_hovered_key(self, key: str | None):
+        """Highlight *key* (label string from KEYBOARD_ROWS) or clear all."""
+        for k, lbl in self._keys.items():
+            lbl.setStyleSheet(self._key_style(key is not None and k == key))
+
+    def screen_rect(self) -> tuple:
+        """Global on-screen rectangle (x0, y0, w, h) for VM hit-testing."""
+        p = self.mapToGlobal(QPoint(0, 0))
+        return (p.x(), p.y(), self.width(), self.height())
+
+
+class CapabilitiesOverlay(QWidget):
+    """Floating HUD panel listing current skills, voice commands and gestures.
+
+    Renders the SAME runtime data the spoken "what can you do" summary uses
+    (``core.capabilities.gather_capabilities``), so the on-screen list can
+    never drift from what the assistant would actually do — new skills,
+    intents or gestures appear here automatically.
+    """
+
+    _OW, _OH = 640, 640
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setStyleSheet(f"""
+            CapabilitiesOverlay {{
+                background: rgba(0, 6, 10, 245);
+                border: 1px solid {C.BORDER_B};
+                border-radius: 6px;
+            }}
+        """)
+        _root = QVBoxLayout(self)
+        _root.setContentsMargins(0, 0, 0, 0)
+
+        _hdr = QHBoxLayout()
+        _hdr.setContentsMargins(24, 14, 24, 2)
+        _title = QLabel("◈  CAPABILITIES")
+        _title.setFont(QFont("Courier New", 12, QFont.Weight.Bold))
+        _title.setStyleSheet(f"color: {C.PRI}; background: transparent;")
+        _hdr.addWidget(_title)
+        _hdr.addStretch()
+        _hint = QLabel("F1 / ESC to close")
+        _hint.setFont(QFont("Courier New", 7))
+        _hint.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
+        _hdr.addWidget(_hint)
+        _x_btn = QPushButton("✕")
+        _x_btn.setFixedSize(18, 18)
+        _x_btn.setFont(QFont("Courier New", 8))
+        _x_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        _x_btn.setStyleSheet(
+            f"color: {C.TEXT_DIM}; background: transparent; border: none;"
+        )
+        _x_btn.clicked.connect(self.hide)
+        _hdr.addWidget(_x_btn)
+        _root.addLayout(_hdr)
+
+        self._scroll = QScrollArea()
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff,
+        )
+        self._scroll.setStyleSheet(f"""
+            QScrollArea {{ background: transparent; border: none; }}
+            QScrollBar:vertical {{ width: 5px; background: transparent; }}
+            QScrollBar::handle:vertical {{ background: {C.BORDER_B};
+                border-radius: 2px; min-height: 20px; }}
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
+        """)
+        self._content = QWidget()
+        self._content.setStyleSheet("background: transparent;")
+        self._lay = QVBoxLayout(self._content)
+        self._lay.setContentsMargins(24, 14, 24, 20)
+        self._lay.setSpacing(6)
+        self._scroll.setWidget(self._content)
+        _root.addWidget(self._scroll, stretch=1)
+
+        self.refresh()
+
+    # ── rendering ──────────────────────────────────────────────────────────
+    def _clear(self):
+        while self._lay.count():
+            item = self._lay.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+
+    def _section_header(self, txt):
+        lbl = QLabel(txt)
+        lbl.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
+        lbl.setStyleSheet(f"color: {C.TEXT_MED}; background: transparent;"
+                          f"border-bottom: 1px solid {C.BORDER}; padding: 6px 0 3px 0;")
+        self._lay.addWidget(lbl)
+
+    def _item(self, name, label, color=C.PRI):
+        row = QWidget()
+        row.setStyleSheet(f"background: {C.PANEL2}; border: 1px solid {C.BORDER_A};"
+                          f"border-radius: 3px;")
+        lay = QHBoxLayout(row)
+        lay.setContentsMargins(10, 6, 10, 6)
+        lay.setSpacing(8)
+        name_lbl = QLabel(name)
+        name_lbl.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
+        name_lbl.setStyleSheet(f"color: {color}; background: transparent;")
+        lay.addWidget(name_lbl)
+        lay.addStretch()
+        label_lbl = QLabel(label)
+        label_lbl.setFont(QFont("Courier New", 7))
+        label_lbl.setWordWrap(True)
+        label_lbl.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
+        label_lbl.setMaximumWidth(400)
+        lay.addWidget(label_lbl)
+        self._lay.addWidget(row)
+
+    def refresh(self):
+        """Rebuild the list from the live registries (idempotent, re-callable)."""
+        self._clear()
+        try:
+            from core.capabilities import gather_capabilities
+            data = gather_capabilities()
+        except Exception as exc:
+            logger.error("CapabilitiesOverlay refresh failed: %s", exc)
+            self._section_header("UNAVAILABLE")
+            lbl = QLabel("Could not read capabilities.")
+            lbl.setFont(QFont("Courier New", 8))
+            lbl.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
+            self._lay.addWidget(lbl)
+            self._lay.addStretch()
+            return
+
+        total = sum(len(v) for v in data.values())
+        if total == 0:
+            self._section_header("NOTHING LOADED")
+            lbl = QLabel("No skills, commands or gestures are registered right now.")
+            lbl.setFont(QFont("Courier New", 8))
+            lbl.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
+            self._lay.addWidget(lbl)
+            self._lay.addStretch()
+            return
+
+        if data["skills"]:
+            self._section_header(f"SKILLS — {len(data['skills'])}")
+            for name, description in data["skills"]:
+                self._item(name.upper(), description)
+        if data["commands"]:
+            self._section_header(f"VOICE COMMANDS — {len(data['commands'])}")
+            for name, label in data["commands"]:
+                self._item(name.upper(), f'SAY "{label}"', C.ACC2)
+        if data["gestures"]:
+            self._section_header(f"GESTURES — {len(data['gestures'])}")
+            for name, label in data["gestures"]:
+                self._item(name.upper(), label.upper(), C.GREEN)
+        self._lay.addStretch()
 
 
 class ClipboardPanel(QWidget):
@@ -4261,6 +4576,10 @@ class MainWindow(QMainWindow):
     _gesture_flash_sig = pyqtSignal(str)       # thread-safe: HUD confirmation flash
     _toggle_mute_sig   = pyqtSignal()          # thread-safe: gesture-path mute toggle
     _view_cycle_sig    = pyqtSignal(int)       # thread-safe: cycle HUD core view (±1)
+    _vm_mode_sig   = pyqtSignal(object)        # thread-safe: VirtualMachine.Mode changed
+    _vm_note_sig   = pyqtSignal(str)           # thread-safe: virtual-mouse log note
+    _vm_hover_sig  = pyqtSignal(object)        # thread-safe: hovered virtual key
+    _vm_enable_sig = pyqtSignal(bool)          # thread-safe: enable/disable the virtual-mouse feature
 
     def __init__(self, face_path: str):
         super().__init__()
@@ -4303,6 +4622,7 @@ class MainWindow(QMainWindow):
         self._customize_open_evt: threading.Event | None = None
         self._settings_overlay: SettingsOverlay | None = None
         self._settings_open_evt: threading.Event | None = None
+        self._capabilities_overlay: CapabilitiesOverlay | None = None
         self._app_config = None   # shared AppConfig instance, attached by JarvisLive
         self.on_close: callable | None = None
 
@@ -4452,6 +4772,8 @@ class MainWindow(QMainWindow):
         sc_intr.activated.connect(self._do_interrupt)
         sc_sett = QShortcut(QKeySequence("F12"), self)
         sc_sett.activated.connect(self._open_settings)
+        sc_caps = QShortcut(QKeySequence("F1"), self)
+        sc_caps.activated.connect(self._open_capabilities)
 
         # Push-to-talk — key is (re)wired from config by JarvisLive.
         self.set_push_to_talk_key("F9", None)
@@ -4460,6 +4782,35 @@ class MainWindow(QMainWindow):
         self._gesture: "GestureController | None" = None
         self._gesture_active = False
         self._gesture_actions: "GestureActionMapper | None" = None
+
+        # ── Virtual mouse / keyboard (opt-in; shares the camera pipeline) ────
+        self._vm = None
+        self._vm_active = False
+        self._vm_auto_camera = False  # True when WE started the camera for the VM feature
+        self._kbd_overlay: "VirtualKeyboardOverlay | None" = None
+        self._vm_mode_sig.connect(self._on_vm_mode)
+        self._vm_note_sig.connect(lambda t: self._log.append_log("SYS: " + str(t)))
+        self._vm_hover_sig.connect(self._on_vm_hover)
+        self._vm_enable_sig.connect(self._apply_virtual_mouse_enabled)
+
+        # Persistent mode badge (child of central widget, top-right corner).
+        self._vm_badge = QLabel("◈ VIRTUAL MOUSE")
+        self._vm_badge.setFont(QFont("Courier New", 9, QFont.Weight.Bold))
+        self._vm_badge.setStyleSheet(f"""
+            QLabel {{
+                color: {C.PRI}; background: rgba(0, 6, 10, 235);
+                border: 1px solid {C.PRI_DIM}; border-radius: 4px;
+                padding: 4px 10px;
+            }}
+        """)
+        self._vm_badge.setAttribute(
+            Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._vm_badge.setParent(self.centralWidget())
+        self._vm_badge.adjustSize()
+        self._vm_badge.hide()
+
+        sc_vm_exit = QShortcut(QKeySequence("Escape"), self)
+        sc_vm_exit.activated.connect(self._vm_exit_shortcut)
 
     def closeEvent(self, event):
         if self.on_close:
@@ -4494,6 +4845,12 @@ class MainWindow(QMainWindow):
             self._cam_frame_sig.emit(img_bytes)
 
         def _on_gesture(gesture, data):
+            # Virtual mouse/keyboard mode owns the gesture stream: while MOUSE
+            # mode is active (or a fist toggle is pending) the discrete
+            # gesture→action mapping is suspended so pinch/spread/etc. drive the
+            # cursor instead of waking/muting/sleeping the assistant.
+            if self._vm is not None and self._vm.suspend_discrete():
+                return
             mapper = self._gesture_actions
             if mapper is None:
                 return
@@ -4528,6 +4885,31 @@ class MainWindow(QMainWindow):
         gc.on_gesture = _on_gesture
         self._gesture = gc
 
+        # Virtual mouse/keyboard mode — consumes the raw landmark stream via
+        # on_tracking and owns the fist-hold mode toggle.  Its callbacks marshal
+        # to the Qt main thread through queued signals.
+        try:
+            from core.vision.virtual_mouse import (
+                PyAutoGUIBackend, VirtualMachine, VirtualMachineConfig,
+            )
+            from core.config import AppConfig as _AppConfig
+            if self._app_config is not None:
+                cfg = self._app_config
+            else:
+                cfg = _AppConfig.load()
+            self._vm = VirtualMachine(
+                config=VirtualMachineConfig.from_app_config(cfg),
+                backend=PyAutoGUIBackend(),
+            )
+            self._vm.on_mode_changed = self._vm_mode_sig.emit
+            self._vm.on_hover_key = self._vm_hover_sig.emit
+            self._vm.on_note = lambda t: self._vm_note_sig.emit(str(t))
+            self._vm.on_key_typed = lambda t: self._vm_note_sig.emit(f"⌨ {t}")
+            gc.on_tracking = self._vm.handle_tracking
+        except Exception as e:
+            self._log_sig.emit(f"ERR: Virtual mouse init — {e}")
+            self._vm = None
+
     def _local_gesture_deps(self) -> dict:
         """Fallback gesture deps (no StateMachine wired): UI-local actions only."""
         return {
@@ -4559,24 +4941,184 @@ class MainWindow(QMainWindow):
         self.hud.update()
         self._log.append_log(f"SYS: HUD view → {nxt}")
 
-    def _toggle_gesture_mode(self):
+    def _start_gesture_camera(self, reason: str = "button") -> bool:
+        """Start the gesture/camera pipeline (idempotent). Returns True if the
+        camera is live, False if deps are missing or the device failed to open.
+        Shared by the manual HUD button and the virtual-mouse enable path."""
         self._init_gesture()
         if not self._gesture or not self._gesture.available:
             self._gesture_btn.setChecked(False)
             self._log.append_log("ERR: Gesture not available — install mediapipe + opencv-python")
-            return
+            return False
         if self._gesture_active:
-            self._gesture.stop()
-            self._gesture_active = False
-            self._hud_cam_stack.setCurrentIndex(0)
-            self._cam_live_lbl.clear()
+            return True
+        # Pass the user's pinned camera_index (AppConfig) if set; otherwise the
+        # controller auto-detects by scanning indices 0..3 (see _open_camera).
+        _cam_idx = None
+        if self._app_config is not None:
+            _cam_idx = getattr(self._app_config, "camera_index", None)
+        if not self._gesture.start(camera_id=_cam_idx):
             self._gesture_btn.setChecked(False)
-            self._log.append_log("SYS: Gesture control deactivated")
+            self._log.append_log(
+                "ERR: Camera failed to open — is it in use by another app, "
+                "or blocked by permissions?")
+            return False
+        self._gesture_active = True
+        self._hud_cam_stack.setCurrentIndex(1)
+        self._gesture_btn.setChecked(True)
+        self._log.append_log(
+            f"SYS: Gesture control activated ({reason}) — camera feed active")
+        return True
+
+    def _stop_gesture_camera(self, reason: str = "button"):
+        """Stop the gesture/camera pipeline (idempotent)."""
+        if not self._gesture_active:
+            self._gesture_btn.setChecked(False)
+            return
+        self._gesture.stop()
+        self._gesture_active = False
+        self._hud_cam_stack.setCurrentIndex(0)
+        self._cam_live_lbl.clear()
+        self._gesture_btn.setChecked(False)
+        self._log.append_log(f"SYS: Gesture control deactivated ({reason})")
+
+    def _toggle_gesture_mode(self):
+        if self._gesture_active:
+            self._stop_gesture_camera()
         else:
-            self._gesture.start()
-            self._gesture_active = True
-            self._hud_cam_stack.setCurrentIndex(1)
-            self._log.append_log("SYS: Gesture control activated — camera feed active")
+            self._start_gesture_camera()
+
+    def _apply_virtual_mouse_enabled(self, enabled: bool):
+        """Qt-main-thread slot: arm/disarm the virtual-mouse feature.
+
+        Enabling ensures the gesture/camera pipeline is running so the raw
+        landmark stream reaches the VirtualMachine (this was the gap: the
+        config flag alone never started the camera).  Disabling exits MOUSE
+        mode and stops a pipeline we auto-started."""
+        if not enabled:
+            if self._vm is not None and self._vm.is_active:
+                self._vm.toggle_mode(reason="Config disabled")
+            self._vm_active = False
+            if self._vm_badge is not None:
+                self._vm_badge.hide()
+            if self._kbd_overlay is not None and self._kbd_overlay.isVisible():
+                self._kbd_overlay.hide()
+            self._kbd_btn.setChecked(False)
+            if self._vm_auto_camera and self._gesture_active:
+                self._stop_gesture_camera(reason="virtual mouse disabled")
+            self._vm_auto_camera = False
+            return
+
+        if self._start_gesture_camera(reason="virtual mouse enabled"):
+            self._vm_auto_camera = True
+            self._update_vm_from_config()
+            self._log.append_log(
+                "SYS: Virtual mouse armed — hold a fist 1.5s to enable cursor")
+
+    # ── Virtual mouse / keyboard ───────────────────────────────────────────
+
+    def _update_vm_from_config(self):
+        """Re-read the virtual-mouse tunables from the shared AppConfig
+        (called after the HUD settings panel applies)."""
+        if self._vm is None or self._app_config is None:
+            return
+        from core.vision.virtual_mouse import VirtualMachineConfig
+        self._vm.config = VirtualMachineConfig.from_app_config(self._app_config)
+
+    def _vm_exit_shortcut(self):
+        """Escape while focused: always drop back to normal gesture mode."""
+        if self._vm is not None and self._vm.is_active:
+            self._vm.toggle_mode(reason="Escape")
+            self._vm_active = False
+            if self._vm_badge is not None:
+                self._vm_badge.hide()
+
+    def _toggle_keyboard(self):
+        """Show/hide the floating on-screen QWERTY overlay (VM mode only)."""
+        if self._vm is None or not self._vm_active:
+            self._log.append_log(
+                "SYS: Enable virtual mouse mode first (hold a fist 1.5s)")
+            self._kbd_btn.setChecked(False)
+            return
+        if self._kbd_overlay is None:
+            self._kbd_overlay = VirtualKeyboardOverlay()
+        if self._kbd_overlay.isVisible():
+            self._kbd_overlay.hide()
+            self._kbd_btn.setChecked(False)
+        else:
+            self._place_keyboard()
+            self._kbd_overlay.show()
+            self._kbd_btn.setChecked(True)
+        self._sync_keyboard_overlay()
+
+    def _place_keyboard(self):
+        """Anchor the floating keyboard to the screen's bottom-right corner."""
+        if self._kbd_overlay is None:
+            return
+        screen = QApplication.primaryScreen().availableGeometry()
+        ow, oh = VirtualKeyboardOverlay._OW, VirtualKeyboardOverlay._OH
+        self._kbd_overlay.setGeometry(
+            screen.right() - ow - 24, screen.bottom() - oh - 24, ow, oh,
+        )
+
+    def _sync_keyboard_overlay(self):
+        """Register the overlay's on-screen rectangle with the VM so dwell /
+        pinch hit-testing matches what the user sees."""
+        if self._vm is None:
+            return
+        visible = bool(
+            self._vm_active and self._kbd_overlay is not None
+            and self._kbd_overlay.isVisible()
+        )
+        bounds = None
+        if visible and self._kbd_overlay is not None:
+            bounds = self._kbd_overlay.screen_rect()
+        self._vm.set_keyboard_overlay(visible, bounds)
+
+    def _on_vm_mode(self, mode):
+        """Slot (queued) — update HUD indicator when virtual-mouse mode flips."""
+        active = bool(
+            mode is not None and getattr(mode, "value", None) in ("mouse", "MOUSE")
+        )
+        self._vm_active = active
+        if self._vm_badge is not None:
+            self._vm_badge.setVisible(active)
+            if active:
+                self._vm_badge.adjustSize()
+                cw = self.centralWidget()
+                self._vm_badge.setGeometry(
+                    cw.width() - self._vm_badge.width() - 16, 10,
+                    self._vm_badge.width(), self._vm_badge.height())
+                self._vm_badge.raise_()
+        if self._vm is not None:
+            if active:
+                self._sync_keyboard_overlay()
+            else:
+                self._vm.set_keyboard_overlay(False)
+        if self._kbd_overlay is not None and self._kbd_overlay.isVisible():
+            self._kbd_overlay.set_hovered_key(None)
+        self.hud.flash(
+            "◈ VIRTUAL MOUSE ON — fist to exit" if active
+            else "VIRTUAL MOUSE OFF")
+
+    def _on_vm_hover(self, key):
+        """Slot (queued) — highlight the keyboard key under the virtual cursor."""
+        if self._kbd_overlay is not None:
+            self._kbd_overlay.set_hovered_key(str(key) if key else None)
+
+    def toggle_virtual_mouse(self) -> bool:
+        """Thread-safe: flip virtual-mouse mode (voice-intent path)."""
+        if self._vm is None:
+            return False
+        self._vm.toggle_mode(reason="voice")
+        return True
+
+    def set_virtual_mouse(self, active: bool) -> bool:
+        """Thread-safe: set virtual-mouse mode on/off (voice-intent path)."""
+        if self._vm is None:
+            return False
+        self._vm.set_mouse_mode(bool(active), reason="voice")
+        return True
 
     def _show_camera_frame(self, img_bytes: bytes):
         """Slot — display camera preview overlay (main thread)."""
@@ -5050,6 +5592,15 @@ class MainWindow(QMainWindow):
         # Quick drawer — reposition if open
         if hasattr(self, '_quick_drawer') and self._quick_drawer.isVisible():
             self._position_quick_drawer()
+        # Virtual mouse badge — top-right corner
+        if self._vm_badge is not None and self._vm_badge.isVisible():
+            self._vm_badge.adjustSize()
+            self._vm_badge.setGeometry(
+                cw.width() - self._vm_badge.width() - 16, 10,
+                self._vm_badge.width(), self._vm_badge.height())
+        if self._kbd_overlay is not None and self._kbd_overlay.isVisible():
+            self._place_keyboard()
+            self._sync_keyboard_overlay()
 
     def _update_metrics(self):
         snap = _metrics.snapshot()
@@ -5144,6 +5695,23 @@ class MainWindow(QMainWindow):
         self._drawer_btn.clicked.connect(self._toggle_drawer)
         lay.addWidget(self._drawer_btn)
 
+        # ── Capabilities ("what can you do?") ───────────────────────────────
+        self._caps_btn = QPushButton("?")
+        self._caps_btn.setFixedSize(26, 26)
+        self._caps_btn.setFont(QFont("Courier New", 11, QFont.Weight.Bold))
+        self._caps_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._caps_btn.setToolTip("What can I do? (F1)")
+        self._caps_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: transparent; color: {C.TEXT_DIM};
+                border: 1px solid {C.BORDER}; border-radius: 4px;
+            }}
+            QPushButton:hover {{ color: {C.PRI}; border-color: {C.PRI_DIM}; }}
+        """)
+        self._caps_btn.clicked.connect(self._open_capabilities)
+        lay.addSpacing(2)
+        lay.addWidget(self._caps_btn)
+
         # ── Gesture / Camera toggle ──────────────────────────────────────────
         self._gesture_btn = QPushButton("◎")
         self._gesture_btn.setFixedSize(26, 26)
@@ -5165,6 +5733,28 @@ class MainWindow(QMainWindow):
         self._gesture_btn.clicked.connect(self._toggle_gesture_mode)
         lay.addSpacing(4)
         lay.addWidget(self._gesture_btn)
+
+        # ── On-screen keyboard toggle (virtual mouse mode) ──────────────────
+        self._kbd_btn = QPushButton("⌨")
+        self._kbd_btn.setFixedSize(26, 26)
+        self._kbd_btn.setFont(QFont("Courier New", 10))
+        self._kbd_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._kbd_btn.setToolTip("Virtual keyboard (virtual mouse mode)")
+        self._kbd_btn.setCheckable(True)
+        self._kbd_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: transparent; color: {C.TEXT_DIM};
+                border: 1px solid {C.BORDER}; border-radius: 4px;
+            }}
+            QPushButton:hover {{ color: {C.PRI}; border-color: {C.PRI_DIM}; }}
+            QPushButton:checked {{
+                color: {C.GREEN}; border-color: {C.GREEN};
+                background: rgba(0,255,136,0.08);
+            }}
+        """)
+        self._kbd_btn.clicked.connect(self._toggle_keyboard)
+        lay.addSpacing(4)
+        lay.addWidget(self._kbd_btn)
 
         lay.addStretch()
 
@@ -6009,6 +6599,44 @@ class MainWindow(QMainWindow):
             "SYS: HUD settings applied — voice, LLM routing, AI keys, "
             "appearance & system config updated."
         )
+        enabled = bool(getattr(self._app_config, "virtual_mouse_enabled", False))
+        self._apply_virtual_mouse_enabled(enabled)
+        self._update_vm_from_config()
+
+    # ── Capabilities overlay ("what can you do?") ──────────────────────────
+
+    def _open_capabilities(self):
+        """Show the read-only capabilities list overlay (mirrors _open_settings)."""
+        cw = self.centralWidget()
+        ov = self._capabilities_overlay
+        if ov is not None:
+            ov.refresh()        # reflect any newly added/removed items live
+            ov.hide()
+        else:
+            ov = CapabilitiesOverlay(parent=cw)
+            self._capabilities_overlay = ov
+
+        ow, oh = CapabilitiesOverlay._OW, CapabilitiesOverlay._OH
+        oh = min(oh, cw.height() - 16)
+        screen_w = QApplication.primaryScreen().availableGeometry().width()
+        ow = min(ow, max(360, int(screen_w * 0.9)))
+        ov.setGeometry(
+            (cw.width()  - ow) // 2,
+            (cw.height() - oh) // 2,
+            ow, oh,
+        )
+
+        _fx = QGraphicsOpacityEffect(ov)
+        ov.setGraphicsEffect(_fx)
+        _fx.setOpacity(0.0)
+        ov.show()
+        _anim = QPropertyAnimation(_fx, b"opacity", ov)
+        _anim.setDuration(200)
+        _anim.setStartValue(0.0)
+        _anim.setEndValue(1.0)
+        _anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        _anim.start(QPropertyAnimation.DeletionPolicy.DeleteWhenStopped)
+        ov._fade_anim = _anim  # keep a reference alive
 
 
 
@@ -6336,6 +6964,13 @@ class JarvisUI:
     def attach_config(self, cfg):
         """Share the runtime AppConfig instance with the settings UI."""
         self._win.attach_config(cfg)
+
+    def set_virtual_mouse_enabled(self, enabled: bool):
+        """Thread-safe: arm/disarm the virtual-mouse feature.  Enabling starts
+        the gesture/camera pipeline (if not already running) so the raw
+        landmark stream reaches the VirtualMachine; disabling exits MOUSE
+        mode and stops a pipeline we auto-started for this feature."""
+        self._win._vm_enable_sig.emit(bool(enabled))
 
     def prompt_reconfig(self):
         """Thread-safe: show the API key setup overlay (e.g. after an auth error)."""

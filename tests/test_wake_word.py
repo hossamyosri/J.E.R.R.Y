@@ -8,6 +8,7 @@ import pytest
 from core.voice.wake_word import (
     WakeWordListener,
     resolve_wake_word_model,
+    resolve_wake_word_models,
 )
 
 
@@ -56,6 +57,34 @@ class TestResolveWakeWordModel:
         assert name == "mark"
         assert path == str(model_file)
         assert warning is None
+
+
+class TestResolveWakeWordModels:
+    def test_mixed_builtin_and_custom(self, tmp_path):
+        (tmp_path / "mark.onnx").write_bytes(b"fake-onnx")
+        builtin, custom, warnings = resolve_wake_word_models(
+            ["hey jarvis", "mark"], custom_search_dirs=[tmp_path],
+        )
+        assert builtin == ["hey_jarvis"]
+        assert custom == [str(tmp_path / "mark.onnx")]
+        assert warnings == []
+
+    def test_unknown_words_fall_back_with_warnings(self):
+        builtin, custom, warnings = resolve_wake_word_models(["hi"])
+        assert builtin == ["hey_jarvis"]
+        assert custom == []
+        assert len(warnings) == 1
+        assert "hi" in warnings[0]
+
+    def test_empty_input_falls_back_quietly(self):
+        builtin, custom, warnings = resolve_wake_word_models([])
+        assert builtin == ["hey_jarvis"]
+        assert custom == []
+        assert warnings == []
+
+    def test_duplicate_builtin_names_deduplicated(self):
+        builtin, _, _ = resolve_wake_word_models(["hey jarvis", "jarvis"])
+        assert builtin == ["hey_jarvis"]
 
 
 class TestWakeWordListenerWithoutEngine:
@@ -167,6 +196,23 @@ class TestWakeWordListenerOnnxFallback:
         assert "not a built-in openWakeWord model" in caplog.text
         for valid in ("alexa", "hey_jarvis", "hey_mycroft", "hey_rhasspy", "timer", "weather"):
             assert valid in caplog.text
+
+    def test_multiple_models_loaded_together(
+        self, monkeypatch, fake_openwakeword, tmp_path
+    ):
+        (tmp_path / "mark.onnx").write_bytes(b"fake-onnx")
+        self._hide_tflite(monkeypatch)
+        listener = WakeWordListener(
+            callback=lambda: None,
+            wake_word=["hey jarvis", "mark"],
+            custom_model_dirs=[tmp_path],
+        )
+        assert listener.available is True
+        kwargs = fake_openwakeword[0]
+        assert kwargs["wakeword_models"] == ["hey_jarvis"]
+        assert kwargs["custom_model_paths"] == [str(tmp_path / "mark.onnx")]
+        assert kwargs["inference_framework"] == "onnx"
+        assert set(listener._model_keys) == {"hey_jarvis", "mark"}
 
 
 class TestThreshold:

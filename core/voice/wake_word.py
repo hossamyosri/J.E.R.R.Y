@@ -1,19 +1,23 @@
 """Local wake word detection via openWakeWord (fully offline, no API key).
 
 ``WakeWordListener`` runs a dedicated background thread that continuously
-reads the microphone and only wakes the full STT pipeline when the wake
+reads the microphone and only wakes the full STT pipeline when a wake
 phrase is heard — Whisper/Vosk are never transcribing idle audio.
 
-How the configured wake word is resolved:
+How the configured wake word(s) are resolved:
 
-1. A custom ONNX model named ``{wake_word}.onnx`` placed in
-   ``models/wake_word/`` or ``models/wakeword/`` is used verbatim.  This is
-   how custom phrases such as *"mark"* are supported.
-2. Otherwise it must match a built-in openWakeWord model
+1. A custom ONNX model named ``{word}.onnx`` placed in ``models/wake_word/``
+   or ``models/wakeword/`` is used verbatim.  This is how custom phrases such
+   as *"mark"* are supported.
+2. Otherwise the word must match a built-in openWakeWord model
    (``alexa``, ``hey_jarvis``, ``hey_mycroft``, ``hey_rhasspy``,
    ``timer``, ``weather``).
 3. Otherwise it falls back to the built-in ``hey_jarvis`` model and logs a
    clear warning.
+
+Multiple words are supported: ``wake_word: "hey jarvis, computer, mark"``
+(or a YAML list) loads every resolvable model into one openWakeWord
+instance and wakes when *any* of them scores above threshold.
 
 Inference backend
 -----------------
@@ -36,7 +40,7 @@ import queue
 import threading
 import time
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 import numpy as np
 import sounddevice as sd
@@ -88,7 +92,7 @@ def resolve_wake_word_model(
     wake_word: str,
     custom_search_dirs: list[Path] | None = None,
 ) -> tuple[str, str | None, str | None]:
-    """Resolve a configured wake word to an openWakeWord model.
+    """Resolve a single configured wake word to an openWakeWord model.
 
     Returns ``(model_name, custom_model_path_or_None, warning_or_None)``.
 
@@ -128,6 +132,32 @@ def resolve_wake_word_model(
     return FALLBACK_MODEL, None, warning
 
 
+def resolve_wake_word_models(
+    wake_words: list[str],
+    custom_search_dirs: list[Path] | None = None,
+) -> tuple[list[str], list[str], list[str]]:
+    """Resolve one or more wake words to openWakeWord model names + paths.
+
+    Returns ``(builtin_names, custom_paths, warnings)``.  Each resolvable word
+    contributes either a built-in model name or a custom ONNX path; unresolvable
+    words produce a warning (and fall back to the built-in ``hey_jarvis``).
+    """
+    builtin: list[str] = []
+    custom: list[str] = []
+    warnings: list[str] = []
+    for word in wake_words:
+        name, path, warning = resolve_wake_word_model(word, custom_search_dirs)
+        if path is not None:
+            custom.append(path)
+        elif name not in builtin:
+            builtin.append(name)
+        if warning:
+            warnings.append(warning)
+    if not builtin and not custom:
+        builtin.append(FALLBACK_MODEL)
+    return builtin, custom, warnings
+
+
 def _tflite_available() -> bool:
     """True when the ``tflite_runtime`` package can be imported.
 
@@ -146,9 +176,10 @@ def _tflite_available() -> bool:
 class WakeWordListener:
     """Continuous, low-CPU wake word listener running on its own thread.
 
-    :param callback: called (on the listener thread) each time the wake word
+    :param callback: called (on the listener thread) each time a wake word
         is detected.  Keep it fast — do heavy work in another thread.
-    :param wake_word: configured phrase, e.g. ``"mark"`` or ``"hey jarvis"``.
+    :param wake_word: configured phrase(s), e.g. ``"mark"``, ``"hey jarvis"``
+        or ``["hey jarvis", "computer"]``.  Any match wakes the assistant.
     :param sensitivity: 0..1 — higher = more sensitive (lower threshold).
         0.5 maps to the openWakeWord default threshold of 0.5.
     """
@@ -156,7 +187,7 @@ class WakeWordListener:
     def __init__(
         self,
         callback: Callable[[], None],
-        wake_word: str = "hey_jarvis",
+        wake_word: str | list[str] = "hey_jarvis",
         sensitivity: float = 0.5,
         sample_rate: int = SAMPLE_RATE,
         device: str | int | None = None,
@@ -176,23 +207,34 @@ class WakeWordListener:
 
         self.available = False
         self.unavailable_reason = "not initialised"
-        self._model = None
-        self._model_key: str | None = None
+        self._model: Any = None
+        self._model_keys: list[str] = []
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._chunks: queue.Queue[bytes] = queue.Queue(maxsize=16)
         self._buffer = bytearray()
         self._last_trigger = 0.0
 
+        raw_words = wake_word if isinstance(wake_word, list) else [wake_word]
+        words = [" ".join((w or "").lower().strip().split()) for w in raw_words]
+        words = [w for w in words if w]
+        if not words:
+            words = [FALLBACK_MODEL]
+
         search_dirs = list(custom_model_dirs or []) + self._default_model_dirs()
-        model_name, custom_path, warning = resolve_wake_word_model(
-            wake_word, search_dirs,
+        builtin_names, custom_paths, warnings = resolve_wake_word_models(
+            words, search_dirs,
         )
-        self.wake_word = model_name
-        if warning:
+        self.wake_words = list(words)
+        for warning in warnings:
             logger.warning(warning)
 
-        self._init_engine(custom_path)
+        # Human-readable label for logs / UI, e.g. "hello, computer".
+        self.wake_word = ", ".join(builtin_names + [
+            Path(p).stem for p in custom_paths
+        ]) or FALLBACK_MODEL
+
+        self._init_engine(builtin_names, custom_paths)
 
     @staticmethod
     def _default_model_dirs() -> list[Path]:
@@ -207,7 +249,7 @@ class WakeWordListener:
 
     # ── Engine setup ────────────────────────────────────────────────────────
 
-    def _init_engine(self, custom_path: str | None) -> None:
+    def _init_engine(self, builtin_names: list[str], custom_paths: list[str]) -> None:
         try:
             from openwakeword.model import Model  # noqa: PLC0415
         except ImportError:
@@ -229,26 +271,20 @@ class WakeWordListener:
         # otherwise Model() only logs a "switching to onnxruntime" warning and
         # then raises instead of completing the fallback.  Custom models are
         # ONNX files and always use the onnx backend.
-        if custom_path:
-            framework = (
-                "onnx" if custom_path.lower().endswith(".onnx") else "tflite"
-            )
+        if custom_paths:
+            framework = "onnx"
         else:
             framework = "onnx" if not _tflite_available() else "tflite"
 
         try:
-            if custom_path:
-                self._model = Model(
-                    wakeword_models=[], custom_model_paths=[custom_path],
-                    inference_framework=framework,
-                )
-                self._model_key = Path(custom_path).stem
-            else:
-                self._model = Model(
-                    wakeword_models=[self.wake_word],
-                    inference_framework=framework,
-                )
-                self._model_key = self.wake_word
+            self._model = Model(
+                wakeword_models=builtin_names,
+                custom_model_paths=custom_paths,
+                inference_framework=framework,
+            )
+            self._model_keys = (
+                list(builtin_names) + [Path(p).stem for p in custom_paths]
+            )
         except Exception as e:
             self.available = False
             self.unavailable_reason = f"openwakeword model load failed: {e}"
@@ -257,7 +293,7 @@ class WakeWordListener:
 
         self.available = True
         self.unavailable_reason = ""
-        logger.info("Wake word ready — listening for %r", self._model_key)
+        logger.info("Wake word ready — listening for %r", self.wake_word)
 
     # ── Public API ──────────────────────────────────────────────────────────
 
@@ -348,28 +384,39 @@ class WakeWordListener:
             logger.debug("Wake word predict failed: %s", e)
             return
 
-        score = prediction.get(self._model_key)
-        if score is None:
-            score = max(prediction.values(), default=0.0)
-        score = float(score)
+        prediction = dict(prediction or {})
+
+        # Short-circuit to the strongest prediction when none of our configured
+        # keys appear (defensive — should not happen once a model is loaded).
+        keys = self._model_keys or list(prediction.keys())
+        score = float(max((prediction.get(k) or 0.0) for k in keys))
 
         # Smooth with the model's rolling prediction buffer to suppress
         # one-frame false-positive spikes.
         buf = getattr(self._model, "prediction_buffer", None)
         if buf is not None:
-            recent = buf.get(self._model_key)
-            if recent:
-                score = float(sum(recent) / len(recent))
+            smoothed = [
+                self._smoothed(key, prediction, buf) for key in keys
+            ]
+            score = max(smoothed)
 
         if score > self.threshold:
             self._last_trigger = time.monotonic()
             logger.info(
-                "Wake word detected (%s score=%.2f)", self._model_key, score,
+                "Wake word detected (%s score=%.2f)", self.wake_word, score,
             )
             try:
                 self.callback()
             except Exception:
                 logger.exception("Wake word callback failed")
+
+    @staticmethod
+    def _smoothed(key: str, prediction: dict, buf: Any) -> float:
+        """Rolling-averaged score for one model key (0.0 if absent)."""
+        recent = buf.get(key)
+        if recent:
+            return float(sum(recent) / len(recent))
+        return float(prediction.get(key) or 0.0)
 
     @staticmethod
     def _rms(int16_bytes: bytes) -> float:

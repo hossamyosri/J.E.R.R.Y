@@ -1,8 +1,8 @@
 {
   "identity": {
     "language": {
-      "value": "Arabic",
-      "updated": "2026-08-03"
+      "value": "English",
+      "updated": "2026-08-04"
     },
     "full_name": {
       "value": "Hossam",
@@ -27,11 +27,5 @@
   },
   "wishes": {},
   "notes": {},
-  "sessions": [
-    {
-      "date": "2026-08-03",
-      "summary": "User: हेलो शेर\nJ.E.R.R.Y: Welcome sir. J.E.R.R.Y. at your service.\nUser: . Do you see my screen?\nJ.E.R.R.Y: I'm looking at your screen now, sir.\nJ.E.R.R.Y: Yes, sir. I see your screen. You are watching a YouTube video for Tamer Ashour, titled \"Sahebt El Saada\" and \"W Men Bokra\".\n",
-      "language": "en"
-    }
-  ]
+  "sessions": []
 }

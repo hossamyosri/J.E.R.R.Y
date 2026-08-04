@@ -117,6 +117,20 @@ class AppConfig:
     camera_index: int = 0
     allow_degraded_start: bool = False
 
+    # ── Virtual mouse / keyboard (opt-in accessibility feature) ────────────
+    virtual_mouse_enabled: bool = False
+    vm_region: list = field(
+        default_factory=lambda: [0.12, 0.10, 0.88, 0.90]
+    )
+    vm_smoothing: float = 0.2
+    vm_dead_zone: float = 6.0
+    vm_pinch_ratio: float = 0.25
+    vm_toggle_hold: float = 1.5
+    vm_lost_timeout: float = 2.0
+    vm_dwell_ms: int = 500
+    vm_select: str = "dwell"        # "dwell" | "pinch"
+    vm_drag_pixels: float = 14.0
+
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _bus: EventBus = field(default_factory=EventBus, repr=False)
 
@@ -193,6 +207,16 @@ class AppConfig:
                 "morning_brief_enabled": self.morning_brief_enabled,
                 "camera_index": self.camera_index,
                 "allow_degraded_start": self.allow_degraded_start,
+                "virtual_mouse_enabled": self.virtual_mouse_enabled,
+                "vm_region": self.vm_region,
+                "vm_smoothing": self.vm_smoothing,
+                "vm_dead_zone": self.vm_dead_zone,
+                "vm_pinch_ratio": self.vm_pinch_ratio,
+                "vm_toggle_hold": self.vm_toggle_hold,
+                "vm_lost_timeout": self.vm_lost_timeout,
+                "vm_dwell_ms": self.vm_dwell_ms,
+                "vm_select": self.vm_select,
+                "vm_drag_pixels": self.vm_drag_pixels,
             }
             CONFIG_DIR.mkdir(parents=True, exist_ok=True)
             try:
@@ -255,8 +279,28 @@ class AppConfig:
     def is_wake_word_enabled(self) -> bool:
         return self.wake_word_enabled
 
+    def get_wake_words(self) -> list[str]:
+        """Return the configured wake word(s).
+
+        ``wake_word`` may be a single phrase ("hey jarvis"), a comma-separated
+        string ("hey jarvis, computer"), or a YAML list.  Any of the resolved
+        words triggers the assistant.  Empty input falls back to the built-in
+        ``hey_jarvis``.
+        """
+        raw = self.wake_word
+        if raw is None:
+            return ["hey_jarvis"]
+        if isinstance(raw, (list, tuple)):
+            parts = [str(w) for w in raw]
+        else:
+            parts = str(raw).split(",")
+        words = [" ".join(p.strip().lower().split()) for p in parts]
+        words = [w for w in words if w]
+        return words or ["hey_jarvis"]
+
     def get_wake_word(self) -> str:
-        return self.wake_word or "hey_jarvis"
+        """Comma-joined form of the configured wake word(s), for display."""
+        return ", ".join(self.get_wake_words())
 
     def get_wake_sensitivity(self) -> float:
         try:

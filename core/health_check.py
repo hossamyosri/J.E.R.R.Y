@@ -28,6 +28,7 @@ import json
 import os
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable
 
 import requests
@@ -328,12 +329,52 @@ def check_tts(config: AppConfig) -> HealthCheckResult:
         )
 
 
+def check_wake_word(config: AppConfig) -> HealthCheckResult:
+    """Validate the configured wake word(s) resolve to a real model.
+
+    Non-critical: if ``wake_word`` doesn't match a built-in name AND no custom
+    ONNX model exists at the expected path, we still boot (falling back to
+    ``hey_jarvis``) but the message tells the user exactly how to add a custom
+    model instead of just explaining the fallback.
+    """
+    if not config.is_wake_word_enabled():
+        return HealthCheckResult(
+            "wake_word", True, "wake word disabled — skipping", False
+        )
+
+    words = config.get_wake_words()
+    try:
+        from core.voice.wake_word import resolve_wake_word_models
+        builtin, custom, warnings = resolve_wake_word_models(words)
+    except Exception as e:  # pragma: no cover - defensive
+        return HealthCheckResult(
+            "wake_word", True,
+            f"wake word check skipped (openwakeword resolver unavailable): {e}",
+            False,
+        )
+
+    if warnings:
+        detail = "; ".join(warnings) + (
+            " RESOLUTION: to use a custom word, train a model and save it as "
+            "models/wake_word/<word>.onnx (spaces -> underscores), or use a "
+            "built-in name — see docs/CUSTOM_WAKE_MODEL.md for the full guide; "
+            "otherwise clear the file to rely on the hey_jarvis fallback."
+        )
+        return HealthCheckResult("wake_word", False, detail, False)
+
+    used = ", ".join(builtin + [Path(p).stem for p in custom])
+    return HealthCheckResult(
+        "wake_word", True, f"wake word(s): {used}", False
+    )
+
+
 # Registered checks, run in this order.
 _DIAGNOSTIC_CHECKS: tuple[Callable[..., HealthCheckResult], ...] = (
     check_config,
     check_microphone,
     check_llm_endpoint,
     check_tts,
+    check_wake_word,
 )
 
 

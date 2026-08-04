@@ -33,6 +33,21 @@ tts_voice: en-US-GuyNeural
 tts_volume: 1.0
 ui_color: '#00ff30'
 user_name: ''
+virtual_mouse_enabled: true
+vm_dead_zone: 6.0
+vm_drag_pixels: 14.0
+vm_dwell_ms: 500
+vm_lost_timeout: 2.0
+vm_pinch_ratio: 0.25
+vm_region:
+- 0.12
+- 0.1
+- 0.88
+- 0.9
+vm_select: dwell
+vm_smoothing: 0.2
+vm_toggle_hold: 1.5
 wake_sensitivity: 0.66
-wake_word: hey jerry
+wake_word: hey jerry, good morning, hello body, hi bro, i'm here, wake up, lets go,
+  hello welcome
 wake_word_enabled: true

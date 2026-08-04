@@ -17,9 +17,27 @@ Gracefully disables itself if MediaPipe or OpenCV are not installed.
 from __future__ import annotations
 
 import enum
+import logging
+import os
 import threading
 import time
 from typing import Callable
+
+logger = logging.getLogger(__name__)
+
+# NOTE on the "Camera index out of range" log noise:
+# opencv-python 5.x is built with the Orbbec/obsensor backend enabled (the
+# build info shows "Orbbec: YES").  When a NORMAL webcam is opened via the
+# CAP_ANY auto-detection path, that backend probes for an Orbbec 3D camera and
+# prints "obsensor_uvc_stream_channel.cpp ... Camera index out of range" to
+# stderr.  It is HARMLESS enumeration noise and is NOT the reason an open
+# failed.  We pass CAP_DSHOW explicitly on Windows so OpenCV never auto-probes
+# the Orbbec backend in the first place (verified empirically: no noise, and
+# the same index opens cleanly).
+
+# Upper bound (inclusive) for the camera index auto-detection scan.  If index
+# 0 fails to open, 1..3 are tried in order and the first working device wins.
+_MAX_CAMERA_INDEX = 3
 
 
 class Gesture(enum.Enum):
@@ -37,12 +55,19 @@ class Gesture(enum.Enum):
 class GestureController:
     """Background hand tracking and gesture recognition."""
 
-    def __init__(self):
+    def __init__(self, camera_id: int | None = None):
         self._running   = False
         self._thread: threading.Thread | None = None
         self._cap       = None
         self._hands     = None
         self._mp_draw   = None
+
+        # Single-owner camera guard: serializes open/close so a second
+        # start()/stop() can never open a second VideoCapture handle while a
+        # prior attempt/session is still active (a leaked or concurrent handle
+        # makes the same physical camera report "in use").
+        self._open_lock = threading.Lock()
+        self._camera_id = camera_id  # pinned index; None = auto-detect 0..3
 
         self._frame_w     = 320
         self._frame_h     = 240
@@ -55,6 +80,9 @@ class GestureController:
         # Callbacks
         self.on_gesture: Callable[[Gesture, dict], None] | None = None
         self.on_frame: Callable[[object], None] | None = None  # called with processed frame bytes
+        # Continuous raw-landmark stream for the virtual mouse: called every
+        # processed frame (None when no hand).  See VirtualMachine.handle_tracking.
+        self.on_tracking: "Callable[[dict | None], None] | None" = None
 
         self._available = self._check_deps()
         self._cam = None
@@ -71,38 +99,104 @@ class GestureController:
     def available(self) -> bool:
         return self._available
 
-    def start(self, camera_id: int = 0):
-        if not self._available or self._running:
-            return
+    def start(self, camera_id: int | None = None) -> bool:
+        """Open the camera and start the background worker thread.
+
+        Returns True if a working camera is streaming, False otherwise.
+
+        Single-owner guard: a lock serialises open/close.  If start() is
+        requested while a previous open is still in progress on another thread,
+        the second caller blocks on the lock until the first finishes and then
+        reuses the already-running session instead of opening a second handle.
+
+        Camera index handling: *camera_id* (falling back to the value passed to
+        the constructor) is tried first; if it fails to open, indices 0..3 are
+        auto-scanned and the first working device is used (see _open_camera).
+        """
+        if not self._available:
+            logger.warning("GestureController.start() ignored: mediapipe/opencv not installed")
+            return False
         import cv2
         import mediapipe as mp
-        self._cap = cv2.VideoCapture(camera_id)
-        if not self._cap.isOpened():
-            self._cap = None
-            return
-        self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, self._frame_w)
-        self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self._frame_h)
-        self._hands = mp.solutions.hands.Hands(
-            static_image_mode=False,
-            max_num_hands=2,
-            min_detection_confidence=0.6,
-            min_tracking_confidence=0.5,
-        )
-        self._mp_draw = mp.solutions.drawing_utils
-        self._mp_styles = mp.solutions.drawing_styles
-        self._running = True
-        self._thread = threading.Thread(target=self._loop, daemon=True, name="gesture")
-        self._thread.start()
+        with self._open_lock:
+            if self._running:
+                return True
+            preferred = camera_id if camera_id is not None else self._camera_id
+            cap, used = self._open_camera(preferred)
+            if cap is None:
+                return False
+            # Release any stale handle left over from a previously failed or
+            # half-shut-down session before committing the new one.
+            if self._cap is not None:
+                try:
+                    self._cap.release()
+                except Exception:
+                    pass
+                self._cap = None
+            self._cap = cap
+            self._camera_id = used
+            self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, self._frame_w)
+            self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self._frame_h)
+            self._hands = mp.solutions.hands.Hands(
+                static_image_mode=False,
+                max_num_hands=2,
+                min_detection_confidence=0.6,
+                min_tracking_confidence=0.5,
+            )
+            self._mp_draw = mp.solutions.drawing_utils
+            self._mp_styles = mp.solutions.drawing_styles
+            self._running = True
+            self._thread = threading.Thread(target=self._loop, daemon=True, name="gesture")
+            self._thread.start()
+            logger.info("CameraCapture started on camera %d: %dx%d", used, self._frame_w, self._frame_h)
+            return True
+
+    def _open_camera(self, preferred: int | None):
+        """Open a working camera, trying *preferred* first then auto-scanning.
+
+        On Windows the DirectShow backend is requested explicitly so OpenCV
+        never auto-probes the Orbbec/obsensor backend (which emits the harmless
+        "Camera index out of range" noise for normal webcams).  Returns
+        ``(cap, index)`` or ``(None, None)`` if no device opens.
+        """
+        import cv2
+        try:
+            backend = cv2.CAP_DSHOW if os.name == "nt" else cv2.CAP_ANY
+        except AttributeError:
+            backend = cv2.CAP_ANY
+        if preferred is not None and preferred >= 0:
+            candidates = [preferred] + [i for i in range(_MAX_CAMERA_INDEX + 1) if i != preferred]
+        else:
+            candidates = list(range(_MAX_CAMERA_INDEX + 1))
+        for idx in candidates:
+            try:
+                cap = cv2.VideoCapture(idx, backend)
+            except Exception as e:
+                logger.error("CameraCapture: VideoCapture(%d) raised: %s", idx, e)
+                continue
+            if cap.isOpened():
+                return cap, idx
+            try:
+                cap.release()
+            except Exception:
+                pass
+            logger.error(
+                "CameraCapture: camera %d failed to open "
+                "(in use by another app, wrong index, or no permission?)", idx)
+        return None, None
 
     def stop(self):
-        self._running = False
-        if self._thread:
-            self._thread.join(timeout=2)
-            self._thread = None
-        if self._cap:
-            import cv2
-            self._cap.release()
-            self._cap = None
+        with self._open_lock:
+            self._running = False
+            if self._thread:
+                self._thread.join(timeout=2)
+                self._thread = None
+            if self._cap:
+                try:
+                    self._cap.release()
+                except Exception:
+                    pass
+                self._cap = None
 
     def _loop(self):
         import cv2
@@ -153,6 +247,15 @@ class GestureController:
                             hand_landmarks, frame.shape[1], frame.shape[0],
                             scale_w, scale_h)
 
+            # Continuous tracking stream for the virtual mouse (palm center +
+            # raw landmark geometry), emitted every processed frame.
+            if self.on_tracking:
+                track = (
+                    self._hand_tracking_payload(results.multi_hand_landmarks[0])
+                    if results.multi_hand_landmarks else None
+                )
+                self.on_tracking(track)
+
             if gesture != Gesture.NONE and gesture != self._last_gesture:
                 self._gesture_stable_frames = 0
             elif gesture == self._last_gesture:
@@ -173,6 +276,62 @@ class GestureController:
                     self.on_frame(buf.tobytes())
 
             cv2.waitKey(5)
+
+    def _hand_tracking_payload(self, landmarks) -> dict:
+        """Raw hand geometry for the virtual mouse (landmarks are normalized
+        0..1 in the processed 320x240 frame).
+
+        Includes the palm center (midpoint of wrist + middle MCP — more stable
+        than the index fingertip), thumb/index tips and the pinch ratio
+        (thumb-index distance / palm size) so the mouse controller can apply
+        its own configurable click threshold.  ``fist`` and ``two_extended``
+        are derived finger-extension states used for the mode toggle and
+        two-finger scrolling.
+        """
+        import math
+        lm = landmarks.landmark
+
+        def dist(a, b):
+            return math.sqrt((a.x - b.x) ** 2 + (a.y - b.y) ** 2 + (a.z - b.z) ** 2)
+
+        thumb_tip = lm[4]
+        index_tip = lm[8]
+        wrist = lm[0]
+        mid_mcp = lm[9]
+        palm_size = max(dist(wrist, mid_mcp), 1e-6)
+
+        palm_x = (wrist.x + mid_mcp.x) / 2.0
+        palm_y = (wrist.y + mid_mcp.y) / 2.0
+
+        def is_extended(tip, pip):
+            return tip.y < pip.y
+
+        fingers = [
+            is_extended(lm[4], lm[3]),
+            is_extended(lm[8], lm[6]),
+            is_extended(lm[12], lm[10]),
+            is_extended(lm[16], lm[14]),
+            is_extended(lm[20], lm[18]),
+        ]
+        extended_count = sum(fingers)
+
+        return {
+            "present": True,
+            "px": palm_x * 320.0,
+            "py": palm_y * 240.0,
+            "frame_w": 320.0,
+            "frame_h": 240.0,
+            "palm_x": palm_x,
+            "palm_y": palm_y,
+            "thumb_x": thumb_tip.x,
+            "thumb_y": thumb_tip.y,
+            "index_x": index_tip.x,
+            "index_y": index_tip.y,
+            "pinch_ratio": dist(thumb_tip, index_tip) / palm_size,
+            "extended_count": extended_count,
+            "fist": extended_count <= 1,
+            "two_extended": extended_count == 2,
+        }
 
     def _recognize(self, landmarks, w: int, h: int, scale_w: float = 1.0, scale_h: float = 1.0) -> tuple[Gesture, dict]:
         """Detect gesture from MediaPipe hand landmarks."""

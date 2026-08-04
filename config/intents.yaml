@@ -123,3 +123,34 @@ intents:
     response: "Closing {app}."
     saved_ms: 1000
     # Executed by main.py's action dispatcher (actions.computer_settings.close_app).
+
+  - name: describe_capabilities
+    action: describe_capabilities
+    patterns:
+      - '\bwhat (?:can|else can|are) (?:you|u) do\b'
+      - '\bwhat commands (?:do|does) (?:you|u) (?:have|know)\b'
+      - '\b(?:list|show)(?: me)? (?:all )?(?:the |your )?(?:commands|capabilities|skills)\b'
+      - '\b(?:help me|can you help)\b'
+      - '\bwhat (?:are )?(?:you|u) capable of\b'
+    response: "Here is what I can do."
+    saved_ms: 800
+    # NOTE: the actual capability list is generated at runtime by
+    # core.capabilities.describe_capabilities() (wired in main.py's action
+    # dispatcher) so it always reflects the live skill/intent/gesture
+    # registries.  The response above is ONLY the degraded fallback — never
+    # hardcode the list in this YAML.
+
+  - name: virtual_mouse_on
+    action: virtual_mouse_on
+    patterns:
+      - '\b(?:activate|enable|turn on|enter|switch to) (?:the )?(?:virtual |hand )?(?:mouse|mouse mode|cursor control)\b'
+      - '\bmouse mode\b'
+    response: "Virtual mouse on."
+    saved_ms: 200
+
+  - name: virtual_mouse_off
+    action: virtual_mouse_off
+    patterns:
+      - '\b(?:deactivate|disable|turn off|exit|leave) (?:the )?(?:virtual |hand )?(?:mouse|mouse mode|cursor control)\b'
+    response: "Virtual mouse off."
+    saved_ms: 200

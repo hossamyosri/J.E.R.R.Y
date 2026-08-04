@@ -1,0 +1,164 @@
+name: CI
+
+# Mark-L CI — runs the full pytest suite and Pyright type check on every
+# push / PR so nobody has to remember to run tests locally.
+#
+# NOTE: MARK-L targets Windows for a lot of runtime features (speech, mic,
+# PyQt6 overlay, PyGetWindow/pywinauto/pywin32, mss, PyAutoGUI). On the Linux
+# CI runner those runtime features are NOT needed — the test-suite already
+# mocks every hardware path (sounddevice, openwakeword, TTS, vosk,
+# faster-whisper) and PyQt6 UI (pytest.importorskip("PyQt6")). So CI installs
+# just what the tests + type-checker import, and the Windows-only / platform-
+# locked packages in requirements.txt are filtered out at install time (they
+# would otherwise fail `pip install` on linux).
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-and-typecheck:
+    name: Test (pytest) + Type-check (pyright)
+    runs-on: ubuntu-latest
+    env:
+      # PyQt6 SettingsOverlay test already sets this; set it globally so any
+      # Qt widget that loads in CI uses the headless offscreen platform.
+      QT_QPA_PLATFORM: offscreen
+      # Silence tokenizer warnings from faster-whisper / transformers.
+      TOKENIZERS_PARALLELISM: "false"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          # setup-python keys its pip-cache on these files. The generated
+          # requirements-ci.txt (below) is derived from requirements.txt, so a
+          # change to either of these bumps the key and refreshes the cache.
+          cache-dependency-path: |
+            requirements.txt
+            requirements-voice.txt
+
+      # System libraries needed on the Ubuntu runner for modules to import:
+      #   - libportaudio*  -> sounddevice imports it (os.capture / voice).
+      #   - Qt6 runtime    -> ui.py imports PyQt6.QtWidgets (headless GL/xcb).
+      #   - libgomp1       -> onnxruntime (from requirements-voice.txt).
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libportaudio2 \
+            portaudio19-dev \
+            libgl1 \
+            libegl1 \
+            libfontconfig1 \
+            libdbus-1-3 \
+            libgomp1 \
+            libglib2.0-0 \
+            libsndfile1 \
+            libxkbcommon0 \
+            libxkbcommon-x11-0 \
+            libxcb1 \
+            libxcb-cursor0 \
+            libxcb-icccm4 \
+            libxcb-image0 \
+            libxcb-keysyms1 \
+            libxcb-randr0 \
+            libxcb-render-util0 \
+            libxcb-shape0 \
+            libxcb-xfixes0 \
+            libxcb-xinerama0
+
+      # requirements.txt is saved as UTF-16LE (that's why `git diff` shows
+      # garbage / the Read tool refuses it). pip 22.x+ auto-detects the BOM
+      # and decodes UTF-16 fine, so parsing isn't a problem. But we still read
+      # it here (with a BOM-aware decoder) to strip the Windows-only / system-
+      # packages that cannot build on linux, and write a clean UTF-8
+      # requirements-ci.txt for the actual install.
+      - name: Prepare Linux-safe requirements lockfile
+        run: |
+          python <<'PY'
+          import codecs
+          from pathlib import Path
+
+
+          # Packages that cannot install on the Linux runner (Windows-only
+          # or no cross-platform build that works offline in CI):
+          #   pywin32 / pypiwin32 / pywinauto  -> Windows COM/UI automation
+          #   win10toast                        -> Windows toast notifications
+          #   mlx                               -> Apple-Silicon only, no Linux wheel
+          #   mediapipe / opencv*               -> vision/Gesture runtime; a big OpenCV
+          #                                       pull that no test or import-path under
+          #                                       test touches (gesture code only runs
+          #                                       when a camera is present)
+          #   PyAudio                           -> sdist-only (needs portaudio build);
+          #                                       not used by any test
+          EXCLUDE = {
+              "pywin32", "pypiwin32", "pywinauto", "win10toast", "mlx",
+              "mediapipe", "pyaudio",
+              "opencv-python", "opencv-contrib-python",
+          }
+
+
+          # BOM-aware decoder (mirrors pip's _decode_req_file behavior).
+          def decode(path):
+              data = path.read_bytes()
+              boms = [
+                  (codecs.BOM_UTF8, "utf-8"),
+                  (codecs.BOM_UTF32_LE, "utf-32-le"),
+                  (codecs.BOM_UTF32_BE, "utf-32-be"),
+                  (codecs.BOM_UTF16, "utf-16"),
+                  (codecs.BOM_UTF16_LE, "utf-16-le"),
+                  (codecs.BOM_UTF16_BE, "utf-16-be"),
+              ]
+              for bom, enc in boms:
+                  if data.startswith(bom):
+                      return data[len(bom):].decode(enc)
+              return data.decode("utf-8")
+
+
+          def keep_line(raw):
+              # Strip inline comments and drop blank lines.
+              body = raw.split("#", 1)[0].strip()
+              if not body:
+                  return None
+              # Preserve option/multi-file lines verbatim (there are none here,
+              # but be defensive).
+              if body.startswith("-"):
+                  return raw.rstrip()
+              # First token before any version operator or env marker = project name.
+              import re
+              name = re.split(r"[\s<>=~!;]", body, maxsplit=1)[0]
+              if name.lower() in EXCLUDE:
+                  print(f"  skipping (linux-incompatible): {body}")
+                  return None
+              return raw.rstrip()
+
+
+          kept = [l for l in (keep_line(x) for x in decode(Path("requirements.txt")).splitlines()) if l]
+          Path("requirements-ci.txt").write_text("\n".join(kept) + "\n", encoding="utf-8")
+          print(f"Wrote requirements-ci.txt with {len(kept)} kept requirement lines.")
+          PY
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-ci.txt -r requirements-voice.txt
+
+      - name: Run test suite
+        run: python -m pytest -q
+
+      - name: Run type check
+        run: pyright

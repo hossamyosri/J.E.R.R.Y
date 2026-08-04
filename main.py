@@ -734,6 +734,14 @@ class JarvisLive:
         # Share the SAME config object with the UI so the HUD settings panel
         # edits the live instance (in-memory TTS/LLM picks it up instantly).
         self.ui.attach_config(self.config)
+        # If virtual_mouse_enabled is on, arm the feature now: it starts the
+        # gesture/camera pipeline so the hand-tracking stream reaches the
+        # VirtualMachine (previously the flag was inert until the manual
+        # "Camera Gesture Mode" button was clicked).
+        self._vm_feature_state = bool(getattr(self.config, "virtual_mouse_enabled", False))
+        _apply_vm_feature = getattr(self.ui, "set_virtual_mouse_enabled", None)
+        if _apply_vm_feature is not None:
+            _apply_vm_feature(self._vm_feature_state)
         self.history = ConversationHistory(max_turns=50)
         self.skills = SkillRegistry(config=self.config, history=self.history)
         self.pipeline = Pipeline(
@@ -937,6 +945,22 @@ class JarvisLive:
                 _close_app()
                 app_name = str((data or {}).get("app") or "").strip()
                 return f"Closing {app_name}." if app_name else "Closing app."
+            if action_id == "describe_capabilities":
+                # Runtime capability summary — always reflects the live
+                # skill/intent/gesture registries (never a canned list).
+                from core.capabilities import describe_capabilities
+                return describe_capabilities(
+                    skills=self.skills,
+                    intents=self.pipeline.intent_router,
+                    gestures=getattr(self.ui, "_gesture_actions", None),
+                )
+            if action_id in ("virtual_mouse_on", "virtual_mouse_off"):
+                # Voice path for the hand-tracking virtual mouse.  The primary
+                # toggle is a held fist; this lets the user switch modes by voice.
+                if self.ui.set_virtual_mouse(action_id == "virtual_mouse_on"):
+                    return ("Virtual mouse on." if action_id == "virtual_mouse_on"
+                            else "Virtual mouse off.")
+                return ("Virtual mouse unavailable.")
         except Exception:
             logger.exception("Intent action %r failed", action_id)
             return ""
@@ -1113,6 +1137,18 @@ class JarvisLive:
             self._restart_barge_in()
         except Exception as e:
             logger.warning("Barge-in reload failed: %s", e)
+        try:
+            vm_enabled = bool(getattr(self.config, "virtual_mouse_enabled", False))
+            if vm_enabled != self._vm_feature_state:
+                self._vm_feature_state = vm_enabled
+                # Thread-safe: routes to the Qt main thread; starts/stops the
+                # gesture/camera pipeline so toggling the feature in the HUD
+                # settings actually opens/closes the camera feed.
+                _apply_vm_feature = getattr(self.ui, "set_virtual_mouse_enabled", None)
+                if _apply_vm_feature is not None:
+                    _apply_vm_feature(vm_enabled)
+        except Exception as e:
+            logger.warning("Virtual mouse feature reload failed: %s", e)
 
     def _restart_wake_listener(self):
         if self._wake_listener is not None:
@@ -1161,7 +1197,7 @@ class JarvisLive:
             return
         listener = WakeWordListener(
             callback=self._on_wake_word_detected,
-            wake_word=self.config.get_wake_word(),
+            wake_word=self.config.get_wake_words(),
             sensitivity=self.config.get_wake_sensitivity(),
         )
         if not listener.available:
