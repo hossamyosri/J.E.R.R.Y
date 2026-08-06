@@ -68,6 +68,14 @@ class GestureController:
         # makes the same physical camera report "in use").
         self._open_lock = threading.Lock()
         self._camera_id = camera_id  # pinned index; None = auto-detect 0..3
+        # DirectShow on Windows does not always hand the device handle back to
+        # the OS immediately after cap.release(); reopening the SAME index
+        # right away spuriously fails every index with "backend is generally
+        # available but can't be used to capture by index".  We therefore wait
+        # this grace window on the REAL restart path only (never on a fresh
+        # start and never when already running).
+        self._restart_grace = 0.4
+        self._last_release_time: float | None = None
 
         self._frame_w     = 320
         self._frame_h     = 240
@@ -120,7 +128,17 @@ class GestureController:
         import mediapipe as mp
         with self._open_lock:
             if self._running:
+                # Already fully started: unconditionally a no-op.  No release,
+                # no reopen, no hardware touch whatsoever.
                 return True
+            # DSHOW grace period on a GENUINE restart (something called stop()
+            # then start() again).  A fresh first start has no release time and
+            # a running session has already returned above, so this delay never
+            # applies to the common case.
+            if os.name == "nt" and self._last_release_time is not None:
+                elapsed = time.monotonic() - self._last_release_time
+                if elapsed < self._restart_grace:
+                    time.sleep(self._restart_grace - elapsed)
             preferred = camera_id if camera_id is not None else self._camera_id
             cap, used = self._open_camera(preferred)
             if cap is None:
@@ -197,6 +215,7 @@ class GestureController:
                 except Exception:
                     pass
                 self._cap = None
+                self._last_release_time = time.monotonic()
 
     def _loop(self):
         import cv2
@@ -211,6 +230,8 @@ class GestureController:
 
             self._frame_count += 1
 
+            frame = cv2.flip(frame, 1)
+
             # Skip every other frame for light CPU load
             if self._frame_count % 2 == 0:
                 if self.on_frame:
@@ -220,7 +241,6 @@ class GestureController:
                 cv2.waitKey(5)
                 continue
 
-            frame = cv2.flip(frame, 1)
             small = cv2.resize(frame, (320, 240))
             rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
             results = self._hands.process(rgb)

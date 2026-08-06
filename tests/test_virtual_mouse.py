@@ -5,6 +5,10 @@ in for pyautogui, and the mode logic uses a deterministic fake clock, matching
 how gesture_actions.py and other vision code in this repo are tested.
 """
 
+import os
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
 import statistics
 import types
 
@@ -763,3 +767,338 @@ class TestGestureControllerCameraStart:
         finally:
             gc.stop()
         assert gc._running is False
+
+    def test_start_while_running_never_touches_hardware(self, monkeypatch):
+        """A start() while a session is ALREADY fully running must be a pure
+        no-op: zero additional VideoCapture opens, zero reopens."""
+        import cv2
+        import mediapipe as mp
+        from actions.gesture_controller import GestureController
+
+        calls = []
+
+        class _Cap:
+            def isOpened(self):
+                return True
+
+            def set(self, *a):
+                return True
+
+            def read(self):
+                return (False, None)
+
+            def release(self):
+                pass
+
+        class _FakeHands:
+            def process(self, rgb):
+                return types.SimpleNamespace(multi_hand_landmarks=None)
+
+        monkeypatch.setattr(cv2, "VideoCapture", lambda idx, backend=0: (calls.append(idx) or _Cap()))
+        monkeypatch.setattr(mp.solutions.hands, "Hands", lambda **k: _FakeHands())
+        gc = GestureController()
+        gc._available = True
+        try:
+            assert gc.start() is True
+            assert calls == [0]
+            assert gc.start() is True        # already running
+            assert gc.start() is True
+            assert gc.start() is True
+            assert calls == [0]              # still exactly one open, ever
+        finally:
+            gc.stop()
+
+    def test_stop_then_start_respects_grace_delay(self, monkeypatch):
+        """A genuine stop() -> start() cycle waits the DSHOW grace window
+        before reopening; a fresh first start must NOT sleep."""
+        import cv2
+        import mediapipe as mp
+        import time as time_mod
+        from actions.gesture_controller import GestureController
+
+        sleeps = []
+        monkeypatch.setattr(os, "name", "nt")   # force the Windows grace path
+        monkeypatch.setattr(time_mod, "sleep", lambda s: sleeps.append(s))
+
+        class _Cap:
+            def isOpened(self):
+                return True
+
+            def set(self, *a):
+                return True
+
+            def read(self):
+                return (False, None)          # loop idles quietly
+
+            def release(self):
+                pass
+
+        class _FakeHands:
+            def process(self, rgb):
+                return types.SimpleNamespace(multi_hand_landmarks=None)
+
+        monkeypatch.setattr(cv2, "VideoCapture", lambda idx, backend=0: _Cap())
+        monkeypatch.setattr(mp.solutions.hands, "Hands", lambda **k: _FakeHands())
+        gc = GestureController()
+        gc._available = True
+        try:
+            gc.start()
+            assert not any(s >= 0.3 for s in sleeps)  # fresh start: no grace
+            gc.stop()
+            sleeps.clear()
+            gc.start()                               # genuine restart
+            assert any(s >= 0.3 for s in sleeps), sleeps
+        finally:
+            gc.stop()
+
+
+class TestVirtualMouseEnableIdempotency:
+    """Regression: a single settings save funnels into BOTH a direct call
+    (via the `applied` signal) and a queued call (via the config bus).  The
+    `_apply_virtual_mouse_enabled` slot must collapse those to AT MOST one
+    effective camera start (or one stop) for the same logical state change."""
+
+    def _make(self, auto=False, active=False):
+        mw = types.SimpleNamespace(
+            _vm=None,
+            _vm_active=False,
+            _vm_badge=None,
+            _kbd_overlay=None,
+            _kbd_btn=types.SimpleNamespace(setChecked=lambda v: None),
+            _vm_auto_camera=auto,
+            _gesture_active=active,
+            _log=types.SimpleNamespace(append_log=lambda s: None),
+            _starts=0,
+            _stops=0,
+            _start_views=[],
+            _stop_views=[],
+        )
+
+        def _start_cam(reason=None, switch_view=True):
+            mw._starts += 1
+            mw._start_views.append(switch_view)
+            mw._gesture_active = True
+            return True
+
+        def _stop_cam(reason=None, switch_view=True):
+            mw._stops += 1
+            mw._stop_views.append(switch_view)
+            mw._gesture_active = False
+
+        mw._start_gesture_camera = _start_cam
+        mw._stop_gesture_camera = _stop_cam
+        mw._update_vm_from_config = lambda: None
+        return mw
+
+    def _apply(self, stub, enabled):
+        pytest.importorskip("PyQt6")
+        import ui as ui_module
+        ui_module.MainWindow._apply_virtual_mouse_enabled(stub, bool(enabled))
+
+    def test_repeated_enable_touches_camera_once(self):
+        stub = self._make()
+        self._apply(stub, True)      # first enable: starts the camera
+        self._apply(stub, True)      # redundant (config-bus + applied twin)
+        self._apply(stub, True)      # yet another redundant enable
+        assert stub._starts == 1     # exactly ONE camera start
+        assert stub._gesture_active is True
+        assert stub._start_views == [False]   # passive arm never flips the HUD page
+
+    def test_repeated_disable_touches_camera_once(self):
+        stub = self._make(auto=True, active=True)
+        self._apply(stub, False)
+        self._apply(stub, False)
+        assert stub._stops == 1              # exactly one stop
+        assert stub._vm_auto_camera is False
+        assert stub._stop_views == [False]   # passive disarm keeps the current page
+
+    def test_enable_after_disable_restarts_once(self):
+        """A genuine off->on transition restarts the camera exactly once
+        (and the GestureController then honors its restart grace delay)."""
+        stub = self._make(auto=True, active=True)
+        self._apply(stub, False)     # off -> one stop
+        self._apply(stub, True)      # on  -> one start
+        assert stub._stops == 1
+        assert stub._starts == 1
+        assert stub._vm_auto_camera is True
+
+
+# ── Bug 1: camera page switch is gated ─────────────────────────────────────
+
+class _FakeGesture:
+    available = True
+
+    def start(self, camera_id=None):
+        return True
+
+    def stop(self):
+        pass
+
+
+class _FakeStack:
+    def __init__(self):
+        self.current = 0
+
+    def setCurrentIndex(self, i):
+        self.current = i
+
+
+class _FakeBtn:
+    def __init__(self):
+        self.checked = False
+
+    def setChecked(self, v):
+        self.checked = bool(v)
+
+
+class _FakeLbl:
+    def __init__(self):
+        self.cleared = 0
+
+    def clear(self):
+        self.cleared += 1
+
+
+class TestCameraViewSwitching:
+    """Regression: the manual HUD button flips to/from the camera page, but a
+    passive virtual-mouse arm/disarm must start/stop the camera SILENTLY and
+    leave the voice HUD untouched (`switch_view=False`)."""
+
+    def _mw(self):
+        mw = types.SimpleNamespace(
+            _gesture=_FakeGesture(),
+            _gesture_active=False,
+            _gesture_btn=_FakeBtn(),
+            _hud_cam_stack=_FakeStack(),
+            _cam_live_lbl=_FakeLbl(),
+            _app_config=None,
+            _log=types.SimpleNamespace(append_log=lambda s: None),
+        )
+        mw._init_gesture = lambda: None
+        return mw
+
+    def _start(self, mw, switch_view=True):
+        pytest.importorskip("PyQt6")
+        import ui as ui_module
+        ui_module.MainWindow._start_gesture_camera(
+            mw, reason="test", switch_view=switch_view)
+
+    def _stop(self, mw, switch_view=True):
+        pytest.importorskip("PyQt6")
+        import ui as ui_module
+        ui_module.MainWindow._stop_gesture_camera(
+            mw, reason="test", switch_view=switch_view)
+
+    def test_start_switch_view_true_shows_camera_page(self):
+        mw = self._mw()
+        self._start(mw, switch_view=True)
+        assert mw._hud_cam_stack.current == 1
+        assert mw._gesture_active is True
+
+    def test_start_switch_view_false_keeps_voice_page(self):
+        mw = self._mw()
+        self._start(mw, switch_view=False)
+        assert mw._hud_cam_stack.current == 0
+        assert mw._gesture_active is True
+
+    def test_stop_switch_view_true_returns_to_voice_page(self):
+        mw = self._mw()
+        self._start(mw, switch_view=True)
+        self._stop(mw, switch_view=True)
+        assert mw._hud_cam_stack.current == 0
+        assert mw._gesture_active is False
+        assert mw._cam_live_lbl.cleared == 1
+
+    def test_stop_switch_view_false_keeps_current_page(self):
+        mw = self._mw()
+        self._start(mw, switch_view=False)
+        self._stop(mw, switch_view=False)
+        assert mw._hud_cam_stack.current == 0   # never left the voice page
+        assert mw._gesture_active is False
+
+
+# ── Bug 2: all emitted preview frames share one mirror ─────────────────────
+
+class TestGestureMirrorConsistency:
+    """Regression for the alternating-mirror smearing: the loop used to flip
+    only the odd frames, so the light even frames on the preview came through
+    UNmirrored while the annotated odd frames were mirrored.  The feed
+    alternate-flip-flop (a right hand periodically looked left-handed) and
+    ghosted.  The flip must now be applied exactly once, up front, so every
+    emitted frame - light even frames and annotated odd frames alike - has the
+    same orientation."""
+
+    def test_all_emitted_frames_share_one_mirror(self, monkeypatch):
+        import cv2
+        import mediapipe as mp
+        import numpy as np
+        import time as _time
+        from actions.gesture_controller import GestureController
+
+        # Left half red, right half blue (BGR): a horizontal flip swaps the
+        # halves, so the orientation of what reaches imencode is observable.
+        base = np.zeros((240, 320, 3), dtype=np.uint8)
+        base[:, :160, :] = (0, 0, 255)     # red
+        base[:, 160:, :] = (255, 0, 0)     # blue
+
+        class _Cap:
+            def isOpened(self):
+                return True
+
+            def set(self, *a):
+                return True
+
+            def read(self):
+                return (True, base.copy())
+
+            def release(self):
+                pass
+
+        class _FakeHands:
+            def process(self, rgb):
+                return types.SimpleNamespace(multi_hand_landmarks=None)
+
+        monkeypatch.setattr(cv2, "VideoCapture", lambda idx, backend=0: _Cap())
+        monkeypatch.setattr(mp.solutions.hands, "Hands", lambda **k: _FakeHands())
+        monkeypatch.setattr(cv2, "resize", lambda f, d: f)
+        monkeypatch.setattr(cv2, "cvtColor", lambda f, code: f)
+        monkeypatch.setattr(cv2, "waitKey", lambda *a: None)
+
+        flips = []
+        real_flip = cv2.flip
+
+        def _flip(frame, code):
+            flips.append(code)
+            return real_flip(frame, code)
+
+        monkeypatch.setattr(cv2, "flip", _flip)
+
+        recorded = []
+        emitted = []
+
+        def _imencode(ext, arr, *params):
+            recorded.append(arr.copy())
+            return (True, np.zeros(8, dtype=np.uint8))
+
+        monkeypatch.setattr(cv2, "imencode", _imencode)
+
+        gc = GestureController()
+        gc._available = True
+        gc.on_frame = emitted.append
+        deadline = _time.monotonic() + 3.0
+        try:
+            assert gc.start() is True
+            while len(recorded) < 6 and _time.monotonic() < deadline:
+                _time.sleep(0.01)
+            assert len(emitted) >= 4
+            assert len(flips) >= 4
+            assert len(recorded) == len(emitted)
+            # one horizontal flip per captured frame, never more
+            assert all(code == 1 for code in flips)
+            # every emitted frame is mirrored the SAME way: the red half must
+            # sit on the right (left half reads low red -> was the blue half)
+            for arr in recorded:
+                assert arr[:, :160, 2].mean() < 128, \
+                    "an emitted preview frame was emitted UNmirrored"
+        finally:
+            gc.stop()

@@ -27,6 +27,7 @@ import platform
 from pathlib import Path
 
 from core.log_setup import get_logger
+from config.identity import get_assistant_name
 
 logger = get_logger(__name__)
 
@@ -50,5 +51,5 @@ if platform.system() == "Windows":
             sys.executable, sys.executable, postinstall,
         )
 
-logger.info("Setup complete! Run 'python main.py' to start MARK L.")
+logger.info("Setup complete! Run 'python main.py' to start %s.", get_assistant_name())
 

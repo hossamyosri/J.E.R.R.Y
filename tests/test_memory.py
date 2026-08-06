@@ -99,5 +99,5 @@ class TestPopLastSession:
         # Now empty
         assert pop_last_session() is None
 
-    def test_does_not_crash_on_missing_file(self):
+    def test_does_not_crash_on_missing_file(self, mem_path):
         assert pop_last_session() is None

@@ -1,8 +1,8 @@
 {
   "identity": {
     "language": {
-      "value": "English",
-      "updated": "2026-08-04"
+      "value": "Hindi",
+      "updated": "2026-08-05"
     },
     "full_name": {
       "value": "Hossam",
@@ -11,6 +11,10 @@
     "job": {
       "value": "Information Technology Specialist, Engineer",
       "updated": "2026-07-30"
+    },
+    "name": {
+      "value": "Jerry",
+      "updated": "2026-08-04"
     }
   },
   "preferences": {},
@@ -26,6 +30,27 @@
     }
   },
   "wishes": {},
-  "notes": {},
-  "sessions": []
+  "notes": {
+    "__verif__": {
+      "value": "ping",
+      "updated": "2026-08-04"
+    }
+  },
+  "sessions": [
+    {
+      "date": "2026-08-04",
+      "summary": "User: j'y\nMARK L: Hello, sir. How may I assist you?\nUser: , can you hear me?\nMARK L: Yes, sir. I can\nUser: ا عمل برزنتيشن على نفسك\nUser: ث لاث فق رات و اح فظ وا جو ه م لف الداونلود.\nMARK L: تم إنشاء العرض التقديمي بنجاح وحفظه في مجلد التنزيلات الخاص بك، سيدي.",
+      "language": "en"
+    },
+    {
+      "date": "2026-08-04",
+      "summary": "User: هيجريه\nMARK L: التاريخ الهجري اليوم هو 16 صفر 1448 هجري، سيدي.\nUser: Good boy, good boy.\nMARK L: Thank you, sir. How may I assist you?",
+      "language": "en"
+    },
+    {
+      "date": "2026-08-05",
+      "summary": "User: هجري\nUser: Žiūri.\njerry: Sveiki, ser.\nUser: Good morning.\njerry: Good morning, sir. How can I assist you today?\nUser: ب لاي ما كنت ش ناوي اودعك لعمر دياب.\njerry: جارٍ تشغيل \"ما كنتش ناوي اودعك\" لعمرو دياب.\nUser: وطي الصوت\nUser: صوت الجهاز\nUser: 20%.\njerry: اعتذر، efendim، ل",
+      "language": "en"
+    }
+  ]
 }

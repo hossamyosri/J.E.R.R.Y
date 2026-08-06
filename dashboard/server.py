@@ -11,6 +11,7 @@ Install deps:  pip install fastapi "uvicorn[standard]" cryptography bcrypt
 import asyncio
 import base64
 import hashlib
+import json
 import logging
 import re
 import secrets
@@ -52,9 +53,36 @@ _DASHBOARD_DEPS_OK = False
 try:
     from actions.web_search import news_status as _news_status
     from actions.system_monitor import get_system_status as _get_system_status
-    from memory.memory_manager import load_memory as _load_memory
+    from memory.memory_manager import (
+        load_memory as _load_memory,
+        remember as _memory_remember,
+        forget as _memory_forget,
+    )
     _DASHBOARD_DEPS_OK = True
 except ImportError:
+    pass
+
+# ── Optional extras (vision screenshot / live flights / config) ────────────
+_SCREEN_OK = False
+try:
+    from actions.screen_processor import _capture_screen, _capture_camera
+    _SCREEN_OK = True
+except Exception:
+    pass
+
+_CONFIG_OK = False
+try:
+    from core.config import AppConfig as _AppConfig
+    _CONFIG_OK = True
+except Exception:
+    pass
+
+_FLIGHTS_OK = False
+try:
+    from dashboard.flights import fetch_live_flights as _fetch_live_flights
+    from dashboard.flights import fetch_aircraft_route as _fetch_aircraft_route
+    _FLIGHTS_OK = True
+except Exception:
     pass
 
 BASE_DIR    = Path(__file__).resolve().parent.parent
@@ -138,6 +166,44 @@ def _ensure_crypto_js() -> None:
 _ensure_crypto_js()
 
 
+# ── Globe vendor assets (three.js + globe.gl + world GeoJSON, cached once) ──
+_VENDOR_DIR = STATIC_DIR / "vendor"
+
+_VENDOR_ASSETS: dict[str, tuple[str, str]] = {
+    # name -> (cdn url, media_type)
+    "three.min.js": (
+        "https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js",
+        "application/javascript",
+    ),
+    "globe.gl.min.js": (
+        "https://unpkg.com/globe.gl@2.32.4/dist/globe.gl.min.js",
+        "application/javascript",
+    ),
+    "countries.geo.json": (
+        "https://unpkg.com/globe.gl@2.32.4/example/datasets/ne_110m_admin_0_countries.geojson",
+        "application/json",
+    ),
+}
+
+
+def _ensure_vendor_files() -> None:
+    _VENDOR_DIR.mkdir(parents=True, exist_ok=True)
+    for name, (url, _mime) in _VENDOR_ASSETS.items():
+        target = _VENDOR_DIR / name
+        if target.exists():
+            continue
+        try:
+            import urllib.request
+            logger.info("Downloading %s (one-time setup)...", name)
+            urllib.request.urlretrieve(url, str(target))
+            logger.info("Vendor asset cached: %s", name)
+        except Exception as e:
+            logger.warning("Vendor download failed (%s): %s", name, e)
+
+
+_ensure_vendor_files()
+
+
 # ── helpers ───────────────────────────────────────────────────────────────────
 
 def _local_ip() -> str:
@@ -172,6 +238,18 @@ def _read(name: str) -> str:
     return (STATIC_DIR / name).read_text(encoding="utf-8")
 
 
+def _inject_assistant_name(html: str) -> str:
+    """Replace __ASSISTANT_NAME__ (display) / __ASSISTANT_NAME_JS__ (JS string)
+    placeholders with the live assistant name.  Re-evaluated per request so a
+    name change shows up without restarting the dashboard."""
+    name  = get_assistant_name()
+    disp  = name.upper()
+    jsafe = json.dumps(name)   # e.g. "MARK L" — quotes/backslashes escaped for JS
+    return (html
+            .replace("__ASSISTANT_NAME__", disp)
+            .replace("__ASSISTANT_NAME_JS__", jsafe))
+
+
 # ── DashboardServer ───────────────────────────────────────────────────────────
 
 class DashboardServer:
@@ -197,11 +275,31 @@ class DashboardServer:
         self._app_html                    = _read("app.html")
         self.app                          = self._build_app()
 
+        # ── Extended control callbacks (wired from main.py) ─────────────
+        self._interrupt_callback          = None
+        self._mute_callback               = None
+        self._config_callback             = None
+        self._vision_callback             = None
+
         # bcrypt password hash for dashboard login
         self._password_hash: bytes | None = None
 
         # Background thread health registry (name -> is_alive)
         self._threads: dict[str, bool] = {}
+
+    # ── extended control callback registration ─────────────────────────
+
+    def set_interrupt_callback(self, fn) -> None:
+        self._interrupt_callback = fn
+
+    def set_mute_callback(self, fn) -> None:
+        self._mute_callback = fn
+
+    def set_config_callback(self, fn) -> None:
+        self._config_callback = fn
+
+    def set_vision_callback(self, fn) -> None:
+        self._vision_callback = fn
 
     # ── bcrypt password management ──────────────────────────────────────
 
@@ -384,13 +482,14 @@ class DashboardServer:
 
         @app.get("/login", response_class=HTMLResponse)
         async def login_page():
-            return HTMLResponse(self._login_html)
+            return HTMLResponse(_inject_assistant_name(self._login_html))
 
         @app.get("/", response_class=HTMLResponse)
         async def index():
             html = (self._app_html
                     .replace("__IP__", self._ip)
                     .replace("__PORT__", str(PORT)))
+            html = _inject_assistant_name(html)
             return HTMLResponse(html)
 
         @app.post("/login")
@@ -680,6 +779,238 @@ class DashboardServer:
                 return JSONResponse({"error": "Not found"}, status_code=404)
             return FileResponse(str(path), filename=safe)
 
+        # ── Control plane (interrupt / mute / config / vision) ───────────
+
+        @app.post("/api/interrupt")
+        async def interrupt_ep(req: Request):
+            if not _auth(req):
+                return JSONResponse({"error": "Unauthorized"}, status_code=401)
+            if self._interrupt_callback:
+                await asyncio.to_thread(self._interrupt_callback)
+            return JSONResponse({"ok": True})
+
+        @app.post("/api/set-mute")
+        async def set_mute_ep(req: Request):
+            if not _auth(req):
+                return JSONResponse({"error": "Unauthorized"}, status_code=401)
+            try:
+                body = await req.json()
+            except Exception:
+                body = {}
+            muted = body.get("muted")
+            if self._mute_callback:
+                await asyncio.to_thread(self._mute_callback, muted)
+            return JSONResponse({"ok": True})
+
+        @app.get("/api/config")
+        async def get_config(req: Request):
+            if not _auth(req):
+                return JSONResponse({"error": "Unauthorized"}, status_code=401)
+            if not _CONFIG_OK:
+                return JSONResponse({"ok": False, "error": "config_unavailable"}, status_code=503)
+            try:
+                cfg = _AppConfig.load()
+                safe = {
+                    "assistant_name": cfg.assistant_name,
+                    "user_name": cfg.user_name,
+                    "theme": cfg.theme,
+                    "ui_color": cfg.ui_color,
+                    "language": cfg.language,
+                    "mute": cfg.mute,
+                    "tts_engine": cfg.tts_engine,
+                    "tts_voice": cfg.tts_voice,
+                    "tts_speed": cfg.tts_speed,
+                    "tts_volume": cfg.tts_volume,
+                    "stt_engine": cfg.stt_engine,
+                    "stt_model": cfg.stt_model,
+                    "stt_language": cfg.stt_language,
+                    "wake_word_enabled": cfg.wake_word_enabled,
+                    "morning_brief_enabled": cfg.morning_brief_enabled,
+                    "virtual_mouse_enabled": cfg.virtual_mouse_enabled,
+                }
+                return JSONResponse({"ok": True, "config": safe})
+            except Exception as e:
+                return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+
+        @app.post("/api/set-config")
+        async def set_config_ep(req: Request):
+            if not _auth(req):
+                return JSONResponse({"error": "Unauthorized"}, status_code=401)
+            try:
+                body = await req.json()
+            except Exception:
+                return JSONResponse({"ok": False, "error": "bad_request"}, status_code=400)
+            kwargs = {
+                k: v for k, v in body.items()
+                if k in {
+                    "assistant_name", "theme", "ui_color", "language", "mute",
+                    "tts_engine", "tts_voice", "tts_speed", "tts_volume",
+                    "stt_engine", "stt_model", "stt_language",
+                    "wake_word_enabled", "morning_brief_enabled",
+                    "virtual_mouse_enabled", "user_name",
+                } and v is not None
+            }
+            if not kwargs:
+                return JSONResponse({"ok": False, "error": "no_valid_keys"}, status_code=400)
+            if self._config_callback:
+                await asyncio.to_thread(self._config_callback, kwargs)
+            else:
+                # Fallback: persist directly to disk even without the live callback.
+                if _CONFIG_OK:
+                    cfg = _AppConfig.load()
+                    cfg.update(**kwargs)
+            return JSONResponse({"ok": True})
+
+        @app.post("/api/vision")
+        async def vision_ep(req: Request):
+            if not _auth(req):
+                return JSONResponse({"error": "Unauthorized"}, status_code=401)
+            try:
+                body = await req.json()
+            except Exception:
+                return JSONResponse({"ok": False, "error": "bad_request"}, status_code=400)
+            img_b64 = (body.get("image") or "").strip()
+            mime    = (body.get("mime") or "image/jpeg").strip()
+            q       = (body.get("question") or "What do you see?").strip()
+            if not img_b64:
+                return JSONResponse({"ok": False, "error": "no_image"}, status_code=400)
+            if not self._vision_callback:
+                return JSONResponse({"ok": False, "error": "vision_unavailable"}, status_code=503)
+            await asyncio.to_thread(
+                self._vision_callback,
+                {"image": img_b64, "mime": mime, "question": q},
+            )
+            return JSONResponse({"ok": True})
+
+        @app.get("/api/screenshot")
+        async def screenshot_ep(req: Request, angle: str = "screen"):
+            if not _auth(req):
+                return JSONResponse({"error": "Unauthorized"}, status_code=401)
+            if not _SCREEN_OK:
+                return JSONResponse({"ok": False, "error": "screen_capture_unavailable"}, status_code=503)
+            try:
+                if angle == "camera":
+                    img_b, mime_t = await asyncio.to_thread(_capture_camera)
+                else:
+                    img_b, mime_t = await asyncio.to_thread(_capture_screen)
+                return JSONResponse({
+                    "ok": True,
+                    "mime": mime_t,
+                    "image": "data:" + mime_t + ";base64," + base64.b64encode(img_b).decode("ascii"),
+                })
+            except Exception as e:
+                return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+
+        # ── Memory management ──────────────────────────────────────────────
+
+        @app.post("/api/memory")
+        async def add_memory(req: Request):
+            if not _auth(req):
+                return JSONResponse({"error": "Unauthorized"}, status_code=401)
+            try:
+                body = await req.json()
+            except Exception:
+                return JSONResponse({"ok": False, "error": "bad_request"}, status_code=400)
+            key      = (body.get("key") or "").strip()
+            value    = (body.get("value") or "").strip()
+            category = (body.get("category") or "notes").strip()
+            if not key or not value:
+                return JSONResponse({"ok": False, "error": "key_and_value_required"}, status_code=400)
+            try:
+                msg = await asyncio.to_thread(_memory_remember, key, value, category)
+                return JSONResponse({"ok": True, "message": msg})
+            except Exception as e:
+                return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+
+        @app.post("/api/memory/delete")
+        async def delete_memory(req: Request):
+            if not _auth(req):
+                return JSONResponse({"error": "Unauthorized"}, status_code=401)
+            try:
+                body = await req.json()
+            except Exception:
+                return JSONResponse({"ok": False, "error": "bad_request"}, status_code=400)
+            key      = (body.get("key") or "").strip()
+            category = (body.get("category") or "notes").strip()
+            if not key:
+                return JSONResponse({"ok": False, "error": "key_required"}, status_code=400)
+            try:
+                msg = await asyncio.to_thread(_memory_forget, key, category)
+                return JSONResponse({"ok": True, "message": msg})
+            except Exception as e:
+                return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+
+        @app.get("/api/memory")
+        async def get_memory_rest(req: Request):
+            if not _auth(req):
+                return JSONResponse({"error": "Unauthorized"}, status_code=401)
+            if not _DASHBOARD_DEPS_OK:
+                return JSONResponse({"ok": True, "entries": []})
+            try:
+                mem = await asyncio.to_thread(_load_memory)
+                entries = []
+                for cat, items in mem.items():
+                    if not isinstance(items, dict):
+                        continue
+                    for key, entry in items.items():
+                        if isinstance(entry, dict) and "value" in entry:
+                            entries.append({
+                                "category": cat,
+                                "key": key,
+                                "value": str(entry["value"])[:200],
+                            })
+                return JSONResponse({"ok": True, "entries": entries})
+            except Exception as e:
+                return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+
+        # ── Chat history replay ────────────────────────────────────────────
+
+        @app.get("/api/chat-history")
+        async def chat_history(req: Request):
+            if not _auth(req):
+                return JSONResponse({"error": "Unauthorized"}, status_code=401)
+            allowed = {"log", "sys", "tool_call"}
+            entries = [m for m in self._history if m.get("type") in allowed][-100:]
+            return JSONResponse({"ok": True, "history": entries})
+
+        # ── Live flights (free OpenSky Network) ────────────────────────────
+
+        @app.get("/api/flights")
+        async def flights_ep(req: Request):
+            if not _auth(req):
+                return JSONResponse({"error": "Unauthorized"}, status_code=401)
+            if not _FLIGHTS_OK:
+                return JSONResponse({"ok": False, "error": "flights_unavailable"}, status_code=503)
+            try:
+                data = await asyncio.to_thread(_fetch_live_flights)
+                return JSONResponse({"ok": True, **data})
+            except Exception as e:
+                return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+
+        @app.get("/api/flight/{icao24}")
+        async def flight_detail(req: Request, icao24: str):
+            if not _auth(req):
+                return JSONResponse({"error": "Unauthorized"}, status_code=401)
+            if not _FLIGHTS_OK:
+                return JSONResponse({"ok": False, "error": "flights_unavailable"}, status_code=503)
+            try:
+                data = await asyncio.to_thread(_fetch_aircraft_route, icao24)
+                return JSONResponse(data)
+            except Exception as e:
+                return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+
+        # ── Vendor assets for the globe ────────────────────────────────────
+
+        @app.get("/static/vendor/{name}")
+        async def vendor_file(name: str):
+            if name not in _VENDOR_ASSETS:
+                return JSONResponse({"error": "Not found"}, status_code=404)
+            path = _VENDOR_DIR / name
+            if not path.exists():
+                return JSONResponse({"error": "Vendor asset not cached; serve over internet required"},
+                                    status_code=503)
+            return FileResponse(str(path), media_type=_VENDOR_ASSETS[name][1])
+
         # ── Main WebSocket ─────────────────────────────────────────────────
 
         @app.websocket("/ws")
@@ -718,6 +1049,26 @@ class DashboardServer:
                         await self._handle_get_threads(websocket, data)
                     elif msg_type == "set_password":
                         await self._handle_set_password(websocket, data)
+                    elif msg_type == "interrupt":
+                        if self._interrupt_callback:
+                            await asyncio.to_thread(self._interrupt_callback)
+                    elif msg_type == "set_mute":
+                        if self._mute_callback:
+                            await asyncio.to_thread(self._mute_callback, data.get("muted"))
+                    elif msg_type == "vision":
+                        if self._vision_callback and data.get("image"):
+                            await asyncio.to_thread(
+                                self._vision_callback,
+                                {
+                                    "image": data["image"],
+                                    "mime": data.get("mime", "image/jpeg"),
+                                    "question": data.get("question", "What do you see?"),
+                                },
+                            )
+                    elif msg_type == "get_chat_history":
+                        allowed = {"log", "sys", "tool_call"}
+                        entries = [m for m in self._history if m.get("type") in allowed][-100:]
+                        await self._ws_respond(websocket, {"type": "chat_history", "history": entries})
             except WebSocketDisconnect:
                 pass
             finally:

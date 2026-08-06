@@ -1,8 +1,9 @@
 allow_degraded_start: true
-assistant_name: J.E.R.R.Y
+assistant_name: jerry
 barge_in_debounce_ms: 300
 barge_in_enabled: true
 camera_index: 0
+gesture_control_enabled: false
 language: en
 llm_model: llama3.2
 llm_provider: openai
@@ -26,7 +27,7 @@ sleep_timeout: 120
 stt_engine: whisper
 stt_language: en
 stt_model: base
-theme: wireframe_lattice
+theme: cyber_amber
 tts_engine: edgetts
 tts_speed: 1.0
 tts_voice: en-US-GuyNeural
@@ -47,7 +48,7 @@ vm_region:
 vm_select: dwell
 vm_smoothing: 0.2
 vm_toggle_hold: 1.5
-wake_sensitivity: 0.66
+wake_sensitivity: 0.86
 wake_word: hey jerry, good morning, hello body, hi bro, i'm here, wake up, lets go,
   hello welcome
-wake_word_enabled: true
+wake_word_enabled: false

@@ -21,7 +21,7 @@
 # If it breaks...
 # Welcome to the club.
 #
-# debugging_hours_lost += 51
+# debugging_hours_lost += 71
 # ================================================================
 
 
@@ -87,6 +87,7 @@ from actions.proactive         import ProactiveEngine
 from actions.background_monitor import (
     add_monitor, remove_monitor, list_monitors, check_all as monitor_check_all,
 )
+from actions.creative_tools import creative_tool
 from memory.config_manager     import get_brief_enabled
 from core.config import AppConfig, BASE_DIR, API_KEYS_PATH
 from core.history import ConversationHistory
@@ -112,7 +113,7 @@ def get_base_dir():
 BASE_DIR        = get_base_dir()
 API_CONFIG_PATH = BASE_DIR / "config" / "api_keys.json"
 PROMPT_PATH     = BASE_DIR / "core" / "prompt.txt"
-LIVE_MODEL          = "models/gemini-2.5-flash-native-audio-preview-12-2025"
+LIVE_MODEL          = "models/gemini-2.5-flash-native-audio-latest"
 CHANNELS            = 1
 SEND_SAMPLE_RATE    = 16000
 RECEIVE_SAMPLE_RATE = 24000
@@ -501,19 +502,13 @@ TOOL_DECLARATIONS = [
             "properties": {},
         }
     },
-    {
-        "name": "shutdown_jarvis",
-        "description": (
-            "Shuts down the assistant completely. "
-            "Call this when the user expresses intent to end the conversation, "
-            "close the assistant, say goodbye, or stop Jarvis. "
-            "The user can say this in ANY language."
-        ),
-        "parameters": {
-            "type": "OBJECT",
-            "properties": {},
-        }
-    },
+    # NOTE: shutdown_jarvis removed from tool declarations — Gemini's Live
+    # session processes continuous mic audio and autonomously calls this
+    # tool based on ambient noise / misheard speech, causing unwanted
+    # auto-shutdowns.  Shutdown is handled via text-based parsing in
+    # _process_dashboard_commands() and the existing window-close / Ctrl+C
+    # paths instead.
+
     {
     "name": "file_processor",
     "description": (
@@ -608,6 +603,82 @@ TOOL_DECLARATIONS = [
                 "value": {"type": "STRING", "description": "Concise value in English (e.g. Fatih, pizza, older sister)"},
             },
             "required": ["category", "key", "value"]
+        }
+    },
+    {
+        "name": "generate_presentation",
+        "description": (
+            "Create a local PowerPoint (.pptx) presentation with a title slide "
+            "and bulleted content slides. No external service required. "
+            "Provide a title and a list of sections, each with a heading and bullet points."
+        ),
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "title": {
+                    "type": "STRING",
+                    "description": "Title for the presentation."
+                },
+                "sections": {
+                    "type": "ARRAY",
+                    "description": (
+                        "List of slides to include. Each section becomes a slide with a heading and bullet points."
+                    ),
+                    "items": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "heading": {"type": "STRING", "description": "Slide heading"},
+                            "bullets": {
+                                "type": "ARRAY",
+                                "description": "Bullet point text for this slide",
+                                "items": {"type": "STRING"}
+                            }
+                        },
+                        "required": ["heading"]
+                    }
+                },
+                "output_path": {
+                    "type": "STRING",
+                    "description": "Optional full path for the .pptx file. Defaults to ~/Downloads/<title>.pptx."
+                },
+            },
+            "required": ["title", "sections"]
+        }
+    },
+    {
+        "name": "canva_create",
+        "description": (
+            "Create a new design asset in Canva. Specify the design type "
+            "(presentation, poster, social_media, etc.) and optional elements to include. "
+            "Returns a URL to edit the design in Canva. Requires Canva API credentials."
+        ),
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "design_type": {
+                    "type": "STRING",
+                    "description": (
+                        "Type of design to create. Examples: "
+                        "presentation, poster, social_media, logo, resume, "
+                        "flyer, infographic, whiteboard."
+                    )
+                },
+                "elements": {
+                    "type": "ARRAY",
+                    "description": (
+                        "Optional list of element descriptors to add to the design. "
+                        "Each element can have 'type' (text, image, shape) and 'content'."
+                    ),
+                    "items": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "type": {"type": "STRING", "description": "Element type: text, image, or shape"},
+                            "content": {"type": "STRING", "description": "Text content or description of the element"},
+                        }
+                    }
+                },
+            },
+            "required": []
         }
     },
 ]
@@ -734,11 +805,16 @@ class JarvisLive:
         # Share the SAME config object with the UI so the HUD settings panel
         # edits the live instance (in-memory TTS/LLM picks it up instantly).
         self.ui.attach_config(self.config)
-        # If virtual_mouse_enabled is on, arm the feature now: it starts the
-        # gesture/camera pipeline so the hand-tracking stream reaches the
-        # VirtualMachine (previously the flag was inert until the manual
-        # "Camera Gesture Mode" button was clicked).
-        self._vm_feature_state = bool(getattr(self.config, "virtual_mouse_enabled", False))
+        # If virtual_mouse_enabled is on AND gesture_control is enabled, arm
+        # the feature now: it starts the gesture/camera pipeline so the
+        # hand-tracking stream reaches the VirtualMachine.  When
+        # gesture_control_enabled is False (default), the camera/GestureController
+        # is never opened at boot — the user can still enable it manually
+        # via the UI button or voice command.
+        self._vm_feature_state = bool(
+            getattr(self.config, "virtual_mouse_enabled", False)
+            and getattr(self.config, "gesture_control_enabled", False)
+        )
         _apply_vm_feature = getattr(self.ui, "set_virtual_mouse_enabled", None)
         if _apply_vm_feature is not None:
             _apply_vm_feature(self._vm_feature_state)
@@ -873,6 +949,14 @@ class JarvisLive:
             )
 
     def _on_text_command(self, text: str):
+        # Exact-phrase shutdown (main chat input): handle locally BEFORE the
+        # text reaches the model so the app actually exits instead of getting
+        # a conversational "goodbye" reply.
+        if self._is_shutdown_command(text):
+            logger.info("Chat text shutdown: %r", text)
+            self.ui.write_log("SYS: Shutdown requested.")
+            self._request_shutdown()
+            return
         if not self._loop or not self.session:
             return
         asyncio.run_coroutine_threadsafe(
@@ -882,6 +966,51 @@ class JarvisLive:
             ),
             self._loop
         )
+
+    # ── Dashboard control callbacks (web → desktop parity) ─────────────────
+
+    def _set_dashboard_mute(self, muted: bool | None = None) -> None:
+        """Web-driven mute toggle. ``None`` toggles, otherwise sets explicitly."""
+        if muted is None:
+            self.ui.toggle_mute()
+        elif muted and not self.ui.muted:
+            self.ui.toggle_mute()
+        elif not muted and self.ui.muted:
+            self.ui.toggle_mute()
+
+    def _set_dashboard_config(self, kwargs: dict) -> None:
+        """Web-driven config update through the live AppConfig instance."""
+        try:
+            self.config.update(**kwargs)
+        except Exception as e:
+            logger.error("Dashboard config update failed: %s", e)
+
+    def _send_dashboard_vision(self, payload: dict) -> None:
+        """Inject a browser-captured image into the live Gemini session."""
+        if not self._loop or not self.session:
+            return
+        img_b64 = (payload.get("image") or "").strip()
+        mime    = (payload.get("mime") or "image/jpeg").strip()
+        q       = (payload.get("question") or "What do you see?").strip()
+        if not img_b64:
+            return
+
+        async def _inject():
+            if not self.session:
+                return
+            try:
+                await self.session.send_client_content(
+                    turns={"parts": [
+                        {"inline_data": {"mime_type": mime, "data": img_b64}},
+                        {"text": q},
+                    ]},
+                    turn_complete=True,
+                )
+                self.ui.write_log("SYS: Web vision frame sent to Gemini.")
+            except Exception as e:
+                logger.warning("Dashboard vision send failed: %s", e)
+
+        asyncio.run_coroutine_threadsafe(_inject(), self._loop)
 
     def _on_gesture_action(self, action_id: str, data: dict) -> str:
         """Dispatch a recognized gesture to an assistant action.
@@ -1128,7 +1257,17 @@ class JarvisLive:
 
         Re-arms the always-on voice listeners so wake-word / barge-in edits
         apply live.  TTS and LLM settings are read on demand at call time and
-        need no re-arming."""
+        need no re-arming.  An assistant-name change refreshes the identity
+        (prompt on next connect) and every name-bearing UI element."""
+        try:
+            new_name = get_assistant_name()
+            if new_name != self._asst_name:
+                self._asst_name = new_name
+                _apply_name = getattr(self.ui, "set_assistant_name", None)
+                if _apply_name is not None:
+                    _apply_name(new_name)
+        except Exception as e:
+            logger.warning("Assistant-name reload failed: %s", e)
         try:
             self._restart_wake_listener()
         except Exception as e:
@@ -1138,7 +1277,15 @@ class JarvisLive:
         except Exception as e:
             logger.warning("Barge-in reload failed: %s", e)
         try:
-            vm_enabled = bool(getattr(self.config, "virtual_mouse_enabled", False))
+            # Same gate as the boot path (main.py __init__): the camera must
+            # NEVER auto-start on a plain virtual_mouse_enabled toggle —
+            # gesture_control_enabled has to be on too.  Without this AND,
+            # ANY config save (name change, TTS tweak, ...) queued a
+            # config:changed event that silently re-armed the camera.
+            vm_enabled = bool(
+                getattr(self.config, "virtual_mouse_enabled", False)
+                and getattr(self.config, "gesture_control_enabled", False)
+            )
             if vm_enabled != self._vm_feature_state:
                 self._vm_feature_state = vm_enabled
                 # Thread-safe: routes to the Qt main thread; starts/stops the
@@ -1286,6 +1433,14 @@ class JarvisLive:
         if not text:
             self.ui.write_log("SYS: Nothing heard.")
             return
+        # Exact-phrase shutdown (wake word / push-to-talk voice): handled
+        # locally so a clear phrase exits the app instead of hitting the
+        # local LLM pipeline as a normal query.
+        if self._is_shutdown_command(text):
+            logger.info("Local voice shutdown: %r", text)
+            self.ui.write_log("SYS: Shutdown requested.")
+            self._request_shutdown()
+            return
         self.ui.write_log(f"You: {text}")
         self.history.add_user(text)
         self._last_user_input = text
@@ -1398,7 +1553,7 @@ class JarvisLive:
             input_audio_transcription={},
             system_instruction="\n".join(parts),
             tools=[{"function_declarations": TOOL_DECLARATIONS}],
-            session_resumption=types.SessionResumptionConfig(),
+            session_resumption=None,
             speech_config=types.SpeechConfig(
                 voice_config=types.VoiceConfig(
                     prebuilt_voice_config=types.PrebuiltVoiceConfig(
@@ -1415,6 +1570,13 @@ class JarvisLive:
         logger.info("Tool call: %s  %s", name, args)
         self.ui.set_state("THINKING")
         self.pipeline.sm.transition(State.THINKING)
+
+        if self._dashboard:
+            asyncio.create_task(self._dashboard.broadcast({
+                "type": "tool_call", "name": name, "state": "start",
+                "args": {k: v for k, v in list(args.items())[:3]},
+                "ts": datetime.now().isoformat(),
+            }))
 
         if name == "save_memory":
             category = args.get("category", "notes")
@@ -1577,9 +1739,25 @@ class JarvisLive:
                 else:
                     result = "Specify action (add/remove/list) and a topic."
 
-            elif name == "shutdown_jarvis":
-                self._request_shutdown()
-                result = "Shutting down now -- goodbye."
+            elif name == "generate_presentation":
+                r = await loop.run_in_executor(
+                    None,
+                    lambda: creative_tool(
+                        {"action": "generate_presentation", **args},
+                        player=self.ui, speak=self.speak,
+                    )
+                )
+                result = r or "Done."
+
+            elif name == "canva_create":
+                r = await loop.run_in_executor(
+                    None,
+                    lambda: creative_tool(
+                        {"action": "canva_create", **args},
+                        player=self.ui, speak=self.speak,
+                    )
+                )
+                result = r or "Done."
 
             else:
                 result = f"Unknown tool: {name}"
@@ -1594,7 +1772,20 @@ class JarvisLive:
             self.ui.set_state("LISTENING")
             self.pipeline.sm.transition(State.LISTENING)
 
-        logger.info("Tool result: %s -> %s", name, str(result)[:80])
+        result_str = str(result)
+        if result_str.startswith("Unknown") or re.search(r"Unknown\b.*\baction\b", result_str):
+            logger.warning(
+                "Tool result: %s -> %s (action=%s, file=%s)",
+                name, result_str[:80], args.get("action"), args.get("file_path"),
+            )
+        else:
+            logger.info("Tool result: %s -> %s", name, result_str[:80])
+        if self._dashboard:
+            asyncio.create_task(self._dashboard.broadcast({
+                "type": "tool_call", "name": name, "state": "done",
+                "result": result_str[:200],
+                "ts": datetime.now().isoformat(),
+            }))
         return types.FunctionResponse(
             id=fc.id, name=name,
             response={"result": result}
@@ -1693,6 +1884,13 @@ class JarvisLive:
                                 continue
 
                             full_in = " ".join(in_buf).strip()
+                            if full_in and self._is_shutdown_command(full_in):
+                                # Exact-phrase shutdown (Gemini Live voice):
+                                # exit locally instead of asking the model,
+                                # which no longer has a shutdown tool.
+                                logger.info("Voice shutdown: %r", full_in)
+                                self.ui.write_log("SYS: Shutdown requested.")
+                                self._request_shutdown()
                             if full_in:
                                 self.ui.write_log(f"You: {full_in}")
                                 self._session_log.append(f"User: {full_in}")
@@ -2010,6 +2208,23 @@ class JarvisLive:
         self.ui.write_log("SYS: Phone connected via Remote Dashboard.")
         self.ui.notify_phone_connected()
 
+    _SHUTDOWN_KEYWORDS = frozenset({
+        "close yourself", "shutdown", "shut down", "shut yourself down",
+        "goodbye", "bye", "exit", "quit", "stop jarvis",
+        "kapat kendini", "kapan", "güle güle",  # Turkish shutdown phrases
+        # Arabic shutdown phrases (incl. common hamza spelling variants)
+        "اقفل نفسك", "أقفل نفسك", "إقفل نفسك",
+        "اغلق نفسك", "أغلق نفسك", "إغلق نفسك",
+    })
+
+    def _is_shutdown_command(self, text: str) -> bool:
+        """Exact-phrase check for a shutdown request (no LLM interpretation).
+
+        Shared by every user-input path — main chat, Gemini Live voice, local
+        STT (wake word / push-to-talk), and the phone dashboard — so a clear
+        phrase match triggers an actual app shutdown from anywhere."""
+        return (text or "").strip().lower().rstrip(".!؟?،؛") in self._SHUTDOWN_KEYWORDS
+
     async def _process_dashboard_commands(self) -> None:
         while True:
             try:
@@ -2018,6 +2233,19 @@ class JarvisLive:
                 )
                 if not text:
                     continue
+
+                # Text-based shutdown — since shutdown_jarvis was removed
+                # from TOOL_DECLARATIONS to prevent auto-firing from ambient
+                # mic audio, typed shutdown commands are handled directly here.
+                if self._is_shutdown_command(text):
+                    logger.info("Dashboard text shutdown: %r", text)
+                    self.ui.write_log("SYS: Shutdown requested (remote).")
+                    self._exit_event.set()
+                    _timer = threading.Timer(SHUTDOWN_HARD_TIMEOUT, self._force_exit)
+                    _timer.daemon = True
+                    _timer.start()
+                    continue
+
                 for _ in range(80):
                     if self.session:
                         break
@@ -2070,8 +2298,42 @@ class JarvisLive:
             return False
         return True
 
+    def _install_loop_exception_handler(self) -> None:
+        """Silence the well-known asyncio-on-Windows-Proactor cosmetic error.
+
+        When a browser tab connected to the local dashboard
+        (https://localhost:5634) is closed or refreshed, the proactor loop
+        logs ``ConnectionResetError: [WinError 10054]`` from
+        ``_ProactorBasePipeTransport._call_connection_lost`` as an unhandled
+        callback exception (an ERROR traceback) every single time.  The client
+        is already gone — there is nothing to recover.
+
+        We intercept ONLY that specific, benign pattern and downgrade it to a
+        DEBUG line.  Every other exception still reaches the previous handler
+        (or the loop default), so no real errors are masked.
+        """
+        loop    = self._loop
+        default = loop.get_exception_handler()
+
+        def _handler(_loop, context: dict):
+            exc = context.get("exception")
+            msg = str(context.get("message", ""))
+            if isinstance(exc, ConnectionResetError) and "_call_connection_lost" in msg:
+                logger.debug(
+                    "Benign connection reset (dashboard client closed) — %s: %s",
+                    type(exc).__name__, exc,
+                )
+                return
+            if default is not None:
+                default(_loop, context)
+            else:
+                _loop.default_exception_handler(context)
+
+        loop.set_exception_handler(_handler)
+
     async def run(self):
         self._loop = asyncio.get_event_loop()
+        self._install_loop_exception_handler()
         self.pipeline.start()
         self.pipeline.sm.transition(State.LISTENING)
 
@@ -2081,6 +2343,10 @@ class JarvisLive:
             from dashboard.server import DashboardServer
             self._dashboard = DashboardServer()
             self._dashboard.set_connect_callback(self._on_phone_connected)
+            self._dashboard.set_interrupt_callback(self.interrupt)
+            self._dashboard.set_mute_callback(self._set_dashboard_mute)
+            self._dashboard.set_config_callback(self._set_dashboard_config)
+            self._dashboard.set_vision_callback(self._send_dashboard_vision)
             self._orphan_tasks.append(asyncio.create_task(self._dashboard.serve()))
             self._orphan_tasks.append(asyncio.create_task(self._process_dashboard_commands()))
             self._orphan_tasks.append(asyncio.create_task(self._send_phone_audio()))

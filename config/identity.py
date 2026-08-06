@@ -32,10 +32,25 @@ _migrate_old_data()
 
 
 def _read_config() -> dict:
+    # config.yaml is the canonical store for non-secret settings; api_keys.json
+    # is legacy and only fills gaps.  Load api_keys.json first so config.yaml
+    # wins whenever both files define the same field.
+    data: dict = {}
     try:
-        return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        _yaml = BASE_DIR / "config" / "config.yaml"
+        if _yaml.exists():
+            import yaml as _yaml_mod
+            data.update(_yaml_mod.safe_load(_yaml.read_text(encoding="utf-8")) or {})
     except Exception:
-        return {}
+        pass
+    try:
+        data.update(
+            {k: v for k, v in json.loads(CONFIG_PATH.read_text(encoding="utf-8")).items()
+             if k not in data}
+        )
+    except Exception:
+        pass
+    return data
 
 
 def get_assistant_name() -> str:

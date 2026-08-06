@@ -2,553 +2,639 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<title>J.A.R.V.I.S — Command Deck</title>
-<meta name="viewport" content="width=device-width,initial-scale=1.0">
+<title>__ASSISTANT_NAME__ — Command Deck</title>
+<meta name="viewport" content="width=device-width,initial-scale=1.0,viewport-fit=cover">
 <script src="/static/crypto.js"></script>
 <style>
-/* ── Reset & Base ───────────────────────────────────────────── */
+/* ═══ Reset & Base ═══════════════════════════════════════════════════════ */
 *,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
 html,body{width:100%;height:100%;overflow:hidden;background:#020617;font-family:'Segoe UI',system-ui,-apple-system,sans-serif;color:#c8d8e8}
-body{background-image:linear-gradient(rgba(0,191,255,0.03) 1px,transparent 1px),linear-gradient(90deg,rgba(0,191,255,0.03) 1px,transparent 1px);background-size:40px 40px;position:relative}
 body::before{content:'';position:fixed;inset:0;background:radial-gradient(ellipse at 50% 45%,rgba(0,191,255,0.06) 0%,transparent 55%);pointer-events:none;z-index:0}
 ::selection{background:rgba(0,191,255,0.3);color:#fff}
 ::-webkit-scrollbar{width:4px;height:4px}
 ::-webkit-scrollbar-thumb{background:rgba(0,191,255,0.25);border-radius:2px}
-::-webkit-scrollbar-thumb:hover{background:rgba(0,191,255,0.4)}
 canvas#reactor{position:fixed;top:0;left:0;width:100%;height:100%;z-index:1;pointer-events:none}
+.glass{background:rgba(2,6,23,0.72);border:1px solid rgba(0,191,255,0.12);border-radius:10px;backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);box-shadow:0 4px 32px rgba(0,0,0,0.4),inset 0 1px 0 rgba(0,191,255,0.06)}
+button{cursor:pointer;font-family:inherit}
+input,select,textarea{font-family:inherit}
 
-/* ── Glass Panel Mixin ──────────────────────────────────────── */
-.glass{background:rgba(2,6,23,0.65);border:1px solid rgba(0,191,255,0.12);border-radius:10px;backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);box-shadow:0 4px 32px rgba(0,0,0,0.4),inset 0 1px 0 rgba(0,191,255,0.06)}
-
-/* ── Top Bar ─────────────────────────────────────────────────── */
-.topbar{position:fixed;top:0;left:0;right:0;height:52px;z-index:20;display:flex;align-items:center;justify-content:space-between;padding:0 22px;background:rgba(2,6,23,0.55);border-bottom:1px solid rgba(0,191,255,0.08);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);font-family:'Courier New',monospace}
-.topbar .brand{font-size:13px;letter-spacing:0.35em;color:#00bfff;text-shadow:0 0 12px rgba(0,191,255,0.4);font-weight:700}
-.topbar .brand span{color:rgba(0,191,255,0.4);font-weight:400}
-.topbar .badges{display:flex;gap:6px;margin-left:18px}
-.badge{font-size:9px;letter-spacing:0.12em;padding:3px 10px;border-radius:999px;background:rgba(0,191,255,0.06);border:1px solid rgba(0,191,255,0.12);color:rgba(0,191,255,0.6);text-transform:uppercase;animation:badgePulse 3s ease-in-out infinite}
+/* ═══ Top Bar ═══════════════════════════════════════════════════════════ */
+.topbar{position:fixed;top:0;left:0;right:0;height:50px;z-index:40;display:flex;align-items:center;justify-content:space-between;padding:0 18px;background:rgba(2,6,23,0.75);border-bottom:1px solid rgba(0,191,255,0.08);backdrop-filter:blur(8px);font-family:'Courier New',monospace}
+.topbar .brand{font-size:13px;letter-spacing:0.3em;color:#00bfff;text-shadow:0 0 12px rgba(0,191,255,0.4);font-weight:700;white-space:nowrap}
+.topbar .brand span{color:rgba(0,191,255,0.4)}
+.topbar .badges{display:flex;gap:6px;margin-left:14px}
+.badge{font-size:9px;letter-spacing:0.12em;padding:3px 9px;border-radius:999px;background:rgba(0,191,255,0.06);border:1px solid rgba(0,191,255,0.12);color:rgba(0,191,255,0.6);text-transform:uppercase;white-space:nowrap}
 .badge.on{color:#00ffc8;border-color:rgba(0,255,200,0.2);background:rgba(0,255,200,0.06)}
-.badge.sec{color:#66ff99;border-color:rgba(102,255,153,0.15)}
-@keyframes badgePulse{0%,100%{opacity:0.7}50%{opacity:1}}
-.topbar .right-stats{display:flex;align-items:center;gap:16px;font-size:10px;color:rgba(200,216,232,0.5);letter-spacing:0.08em}
-.topbar .right-stats .clock{font-size:16px;font-weight:700;color:rgba(200,216,232,0.8);letter-spacing:0.06em;text-shadow:0 0 8px rgba(0,191,255,0.15)}
-.topbar .right-stats .date{color:rgba(200,216,232,0.35)}
-.topbar .right-stats .coord{color:rgba(0,191,255,0.3);font-size:9px}
+.topbar .right-stats{display:flex;align-items:center;gap:12px;font-size:10px;color:rgba(200,216,232,0.5);letter-spacing:0.08em}
+.topbar .right-stats .clock{font-size:15px;font-weight:700;color:rgba(200,216,232,0.85)}
+.topbar .right-stats .date{color:rgba(200,216,232,0.35);font-size:9px}
 .topbar .right-stats .divider{width:1px;height:18px;background:rgba(0,191,255,0.1)}
 
-/* ── Centerpiece container (canvas overlay) ──────────────────── */
-.centerpiece{position:fixed;top:0;left:0;width:100%;height:100%;z-index:1;pointer-events:none;display:flex;align-items:center;justify-content:center}
-.centerpiece .ring-container{position:relative;width:520px;height:520px}
-.centerpiece canvas{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%)}
+/* ═══ Tab Bar ═══════════════════════════════════════════════════════════ */
+.tabbar{position:fixed;top:50px;left:0;right:0;height:44px;z-index:40;display:flex;align-items:stretch;background:rgba(2,6,23,0.85);border-bottom:1px solid rgba(0,191,255,0.08);overflow-x:auto;overflow-y:hidden;backdrop-filter:blur(8px)}
+.tabbar::-webkit-scrollbar{display:none}
+.tab{flex:0 0 auto;display:flex;align-items:center;gap:7px;padding:0 18px;font-family:'Courier New',monospace;font-size:10px;letter-spacing:0.14em;color:rgba(200,216,232,0.45);text-transform:uppercase;border:none;background:transparent;border-bottom:2px solid transparent;white-space:nowrap;transition:color .18s,border-color .18s}
+.tab:hover{color:rgba(200,216,232,0.8)}
+.tab.active{color:#00bfff;border-bottom-color:#00bfff;text-shadow:0 0 10px rgba(0,191,255,0.3)}
+.tab .ic{font-size:13px}
 
-/* ── Left Panel ──────────────────────────────────────────────── */
-.left-panel{position:fixed;top:68px;left:18px;width:200px;z-index:10;padding:16px 14px;pointer-events:auto}
-.left-panel .section-title{font-family:'Courier New',monospace;font-size:8px;letter-spacing:0.2em;color:rgba(0,191,255,0.4);text-transform:uppercase;margin-bottom:10px}
+/* ═══ Views ═════════════════════════════════════════════════════════════ */
+.view{position:fixed;top:94px;left:0;right:0;bottom:0;z-index:5;display:none;overflow:hidden}
+.view.active{display:block}
+.view-body{position:absolute;inset:0;overflow-y:auto;padding:18px}
+
+/* ═══ Home — reactor panels ═════════════════════════════════════════════ */
+#tab-home{background:transparent}
+#tab-home .view-body{padding:0}
+.home-left{position:absolute;top:14px;left:18px;width:196px;padding:16px 14px}
+.home-right{position:absolute;top:14px;right:18px;width:216px;padding:16px 14px}
+.section-title{font-family:'Courier New',monospace;font-size:8px;letter-spacing:0.2em;color:rgba(0,191,255,0.45);text-transform:uppercase;margin-bottom:10px}
 .metric-row{display:flex;justify-content:space-between;align-items:center;padding:5px 0;border-bottom:1px solid rgba(0,191,255,0.04)}
 .metric-row:last-child{border-bottom:none}
-.metric-row .label{font-size:9px;color:rgba(200,216,232,0.4);letter-spacing:0.08em;text-transform:uppercase}
-.metric-row .value{font-family:'Courier New',monospace;font-size:11px;font-weight:700;color:rgba(200,216,232,0.7);min-width:40px;text-align:right}
+.metric-row .label{font-size:9px;color:rgba(200,216,232,0.4);letter-spacing:0.08em;text-transform:uppercase;min-width:52px}
+.metric-row .value{font-family:'Courier New',monospace;font-size:11px;font-weight:700;color:rgba(200,216,232,0.7);min-width:44px;text-align:right}
 .metric-row .bar-wrap{flex:1;height:3px;background:rgba(0,191,255,0.06);border-radius:2px;margin:0 8px;overflow:hidden}
 .metric-row .bar-fill{height:100%;width:0%;border-radius:2px;background:linear-gradient(90deg,#00bfff,rgba(0,255,255,0.6));transition:width 0.6s ease}
 .metric-row .bar-fill.warn{background:linear-gradient(90deg,#ffaa00,#ffcc44)}
 .metric-row .bar-fill.crit{background:linear-gradient(90deg,#ff3355,#ff6688)}
-
-/* ── Right Panel ─────────────────────────────────────────────── */
-.right-panel{position:fixed;top:68px;right:18px;width:220px;z-index:10;padding:16px 14px;pointer-events:auto}
-.right-panel .section-title{font-family:'Courier New',monospace;font-size:8px;letter-spacing:0.2em;color:rgba(0,191,255,0.4);text-transform:uppercase;margin-bottom:8px}
-.log-container{height:140px;overflow-y:auto;font-family:'Courier New',monospace;font-size:9px;line-height:1.7;color:rgba(200,216,232,0.35)}
-.log-container .line{opacity:0;animation:fadeIn 0.3s ease forwards}
-.log-container .line:nth-child(1){animation-delay:0s}
-@keyframes fadeIn{to{opacity:1}}
-.log-container .line .ts{color:rgba(0,191,255,0.2);margin-right:6px}
-.log-container .line .tag{color:rgba(0,191,255,0.5)}
+.log-container{height:132px;overflow-y:auto;font-family:'Courier New',monospace;font-size:9px;line-height:1.7;color:rgba(200,216,232,0.4)}
+.log-container .line{white-space:pre-wrap;word-break:break-word}
+.log-container .line .ts{color:rgba(0,191,255,0.25);margin-right:6px}
 .log-container .line .tag.err{color:#ff3355}
 .log-container .line .tag.ok{color:#00ff88}
-.waveform-box{height:40px;margin-top:8px;position:relative;overflow:hidden;border-radius:4px;background:rgba(0,191,255,0.02);border:1px solid rgba(0,191,255,0.06)}
+.waveform-box{height:36px;margin-top:8px;position:relative;overflow:hidden;border-radius:4px;background:rgba(0,191,255,0.02);border:1px solid rgba(0,191,255,0.06)}
 .waveform-box canvas{width:100%;height:100%}
+.home-bottom{position:fixed;bottom:22px;left:50%;transform:translateX(-50%);z-index:10;padding:12px 22px;display:flex;align-items:center;gap:22px;min-width:min(560px,92vw);justify-content:space-between}
+.home-bottom .item{display:flex;flex-direction:column;gap:2px}
+.home-bottom .item .lbl{font-family:'Courier New',monospace;font-size:7px;letter-spacing:0.18em;color:rgba(0,191,255,0.35);text-transform:uppercase}
+.home-bottom .item .val{font-family:'Courier New',monospace;font-size:11px;font-weight:600;color:rgba(200,216,232,0.75)}
+.home-bottom .item .val.highlight{color:#00bfff;text-shadow:0 0 8px rgba(0,191,255,0.2)}
+.bottom-progress{position:absolute;bottom:0;left:0;height:2px;background:linear-gradient(90deg,#00bfff,rgba(0,255,255,0.6));width:0%;transition:width 0.8s ease}
+.quick-actions{position:fixed;bottom:96px;left:50%;transform:translateX(-50%);z-index:10;display:flex;gap:8px}
+.qa-btn{padding:8px 14px;font-family:'Courier New',monospace;font-size:9px;letter-spacing:0.12em;color:#9fd6ff;background:rgba(2,6,23,0.7);border:1px solid rgba(0,191,255,0.18);border-radius:6px;text-transform:uppercase;transition:all .15s}
+.qa-btn:hover{border-color:#00bfff;color:#fff;box-shadow:0 0 14px rgba(0,191,255,0.15)}
 
-/* ── Bottom Mission Panel ────────────────────────────────────── */
-.bottom-panel{position:fixed;bottom:22px;left:50%;transform:translateX(-50%);z-index:10;padding:14px 24px;display:flex;align-items:center;gap:28px;pointer-events:auto;min-width:480px;justify-content:space-between}
-.bottom-panel .item{display:flex;flex-direction:column;gap:2px}
-.bottom-panel .item .lbl{font-family:'Courier New',monospace;font-size:7px;letter-spacing:0.18em;color:rgba(0,191,255,0.3);text-transform:uppercase}
-.bottom-panel .item .val{font-family:'Courier New',monospace;font-size:11px;font-weight:600;color:rgba(200,216,232,0.7)}
-.bottom-panel .item .val.highlight{color:#00bfff;text-shadow:0 0 8px rgba(0,191,255,0.2)}
-.bottom-progress{position:absolute;bottom:0;left:0;height:2px;background:linear-gradient(90deg,#00bfff,rgba(0,255,255,0.6));border-radius:0 0 10px 10px;transition:width 0.8s ease;width:0%}
+/* ═══ Chat ══════════════════════════════════════════════════════════════ */
+#tab-chat{background:rgba(2,6,23,0.92)}
+.chat-wrap{position:absolute;inset:0;display:flex;flex-direction:column;max-width:860px;margin:0 auto;width:100%}
+.chat-messages{flex:1;overflow-y:auto;padding:18px 18px 10px;display:flex;flex-direction:column;gap:10px}
+.chat-status{padding:0 18px;font-family:'Courier New',monospace;font-size:9px;color:rgba(0,191,255,0.5);letter-spacing:0.1em}
+.msg{display:flex;flex-direction:column;max-width:82%;animation:msgIn .25s ease}
+@keyframes msgIn{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+.msg.user{align-self:flex-end;align-items:flex-end}
+.msg.jarvis{align-self:flex-start;align-items:flex-start}
+.msg .bubble{padding:10px 14px;border-radius:10px;font-size:13px;line-height:1.55;white-space:pre-wrap;word-break:break-word}
+.msg.user .bubble{background:rgba(0,150,255,0.14);border:1px solid rgba(0,191,255,0.25);border-top-right-radius:2px}
+.msg.jarvis .bubble{background:rgba(30,60,110,0.28);border:1px solid rgba(0,191,255,0.14);border-top-left-radius:2px}
+.msg .meta{margin-top:4px;font-family:'Courier New',monospace;font-size:8px;color:rgba(200,216,232,0.3);letter-spacing:0.08em}
+.msg .bubble code{background:rgba(0,191,255,0.12);padding:1px 5px;border-radius:3px;font-size:12px}
+.msg .bubble pre{background:rgba(0,0,0,0.4);padding:10px;border-radius:6px;overflow-x:auto;border:1px solid rgba(0,191,255,0.1);margin:6px 0}
+.msg .bubble a{color:#00bfff}
+.tool-line{align-self:center;display:flex;align-items:center;gap:8px;font-family:'Courier New',monospace;font-size:9px;color:rgba(0,191,255,0.55);letter-spacing:0.08em;text-transform:uppercase;animation:msgIn .25s ease}
+.tool-line .dot{width:6px;height:6px;border-radius:50%;background:#00bfff;box-shadow:0 0 8px #00bfff;animation:blink 1s infinite}
+@keyframes blink{0%,100%{opacity:1}50%{opacity:0.25}}
+.sys-line{align-self:center;font-family:'Courier New',monospace;font-size:9px;color:rgba(200,216,232,0.35);letter-spacing:0.06em}
+.chat-input-bar{display:flex;gap:8px;padding:12px 18px 16px;border-top:1px solid rgba(0,191,255,0.08)}
+.chat-input-bar input{flex:1;background:rgba(2,6,23,0.85);border:1px solid rgba(0,191,255,0.15);border-radius:8px;padding:11px 14px;font-size:13px;color:#d6e4f2;outline:none}
+.chat-input-bar input:focus{border-color:rgba(0,191,255,0.4);box-shadow:0 0 16px rgba(0,191,255,0.06)}
+.chat-input-bar button{padding:0 18px;background:rgba(0,150,255,0.15);border:1px solid rgba(0,191,255,0.3);border-radius:8px;color:#aee2ff;font-family:'Courier New',monospace;font-size:10px;letter-spacing:0.12em;text-transform:uppercase}
+.chat-input-bar button:hover{background:rgba(0,150,255,0.25)}
+.chat-chips{display:flex;gap:6px;padding:0 18px 8px;flex-wrap:wrap}
+.chip{font-family:'Courier New',monospace;font-size:9px;color:#7fb9e8;background:rgba(0,191,255,0.05);border:1px solid rgba(0,191,255,0.14);border-radius:999px;padding:4px 10px;text-transform:uppercase}
+.chip:hover{border-color:rgba(0,191,255,0.4);color:#fff}
 
-/* ── Command Input (overlay) ─────────────────────────────────── */
-.cmd-overlay{position:fixed;bottom:80px;left:50%;transform:translateX(-50%);z-index:15;opacity:0;pointer-events:none;transition:opacity 0.25s ease;width:420px}
+/* ═══ Voice ═════════════════════════════════════════════════════════════ */
+#tab-voice{background:rgba(2,6,23,0.92)}
+.voice-wrap{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:22px;padding:20px}
+.mic-ring{width:150px;height:150px;border-radius:50%;display:flex;align-items:center;justify-content:center;border:2px solid rgba(0,191,255,0.25);background:radial-gradient(circle,rgba(0,191,255,0.08),transparent 70%);transition:all .2s;position:relative}
+.mic-ring.live{border-color:#00ffc8;box-shadow:0 0 40px rgba(0,255,200,0.25);animation:micPulse 1.6s infinite}
+@keyframes micPulse{0%,100%{box-shadow:0 0 20px rgba(0,255,200,0.15)}50%{box-shadow:0 0 50px rgba(0,255,200,0.4)}}
+.mic-ring .mic-ic{font-size:44px;color:#cfeaff;filter:drop-shadow(0 0 10px rgba(0,191,255,0.5))}
+.voice-meter{width:min(420px,86vw);height:60px;display:flex;align-items:flex-end;justify-content:center;gap:3px}
+.voice-meter .bar{width:4px;border-radius:2px;background:linear-gradient(180deg,#00ffc8,#00bfff);transition:height 0.08s}
+.voice-mode-row{display:flex;gap:10px;align-items:center}
+.voice-mode-row label{font-size:11px;color:rgba(200,216,232,0.6)}
+.voice-hint{font-family:'Courier New',monospace;font-size:9px;color:rgba(200,216,232,0.35);letter-spacing:0.1em;text-transform:uppercase;max-width:440px;text-align:center;line-height:1.8}
+.v-btn{padding:10px 20px;font-family:'Courier New',monospace;font-size:10px;letter-spacing:0.14em;color:#aee2ff;background:rgba(0,150,255,0.12);border:1px solid rgba(0,191,255,0.3);border-radius:8px;text-transform:uppercase}
+.v-btn:hover{background:rgba(0,150,255,0.22)}
+
+/* ═══ Vision ════════════════════════════════════════════════════════════ */
+#tab-vision{background:rgba(2,6,23,0.92)}
+.vision-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px;max-width:1100px;margin:0 auto;height:100%}
+.vision-col{display:flex;flex-direction:column;gap:10px;padding:16px}
+.vision-col h3{font-family:'Courier New',monospace;font-size:10px;letter-spacing:0.18em;color:rgba(0,191,255,0.6);text-transform:uppercase}
+.vision-preview{flex:1;border-radius:8px;overflow:hidden;background:rgba(0,0,0,0.35);border:1px solid rgba(0,191,255,0.12);display:flex;align-items:center;justify-content:center;min-height:220px}
+.vision-preview img,.vision-preview video{width:100%;height:100%;object-fit:contain}
+.vision-preview .ph{color:rgba(200,216,232,0.25);font-size:11px;letter-spacing:0.12em}
+.vision-btns{display:flex;gap:8px;flex-wrap:wrap}
+
+/* ═══ Memory / Files / Settings ═════════════════════════════════════════ */
+#tab-memory,#tab-files,#tab-settings{background:rgba(2,6,23,0.92)}
+.panel-wrap{max-width:900px;margin:0 auto;display:flex;flex-direction:column;gap:14px;height:100%}
+.cat-chips{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}
+.cat-chip{font-family:'Courier New',monospace;font-size:9px;color:#7fb9e8;background:rgba(0,191,255,0.05);border:1px solid rgba(0,191,255,0.14);border-radius:999px;padding:4px 12px;text-transform:uppercase}
+.cat-chip.active{background:rgba(0,191,255,0.16);border-color:rgba(0,191,255,0.5);color:#fff}
+.mem-entry{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;padding:10px 12px;border:1px solid rgba(0,191,255,0.08);border-radius:8px;background:rgba(0,191,255,0.03);margin-bottom:8px}
+.mem-entry .k{font-size:11px;color:#9fd6ff;font-weight:600}
+.mem-entry .v{font-size:12px;color:rgba(200,216,232,0.75);margin-top:3px;white-space:pre-wrap;word-break:break-word}
+.mem-entry .del{background:transparent;border:1px solid rgba(255,80,120,0.3);color:#ff6f93;border-radius:6px;padding:4px 10px;font-size:9px;letter-spacing:0.1em;text-transform:uppercase;flex:0 0 auto}
+.mem-entry .del:hover{background:rgba(255,80,120,0.15)}
+.mem-add{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
+.mem-add input,.mem-add select{padding:9px 12px;background:rgba(2,6,23,0.85);border:1px solid rgba(0,191,255,0.15);border-radius:6px;color:#d6e4f2;outline:none;font-size:12px}
+.mem-add input:nth-child(1){flex:1 1 130px}
+.mem-add input:nth-child(2){flex:2 1 240px}
+.dropzone{border:1.5px dashed rgba(0,191,255,0.25);border-radius:10px;padding:26px;text-align:center;color:rgba(200,216,232,0.4);font-size:12px;transition:all .2s}
+.dropzone.hover{border-color:#00ffc8;background:rgba(0,255,200,0.05);color:#00ffc8}
+.upload-progress{height:4px;background:rgba(0,191,255,0.08);border-radius:2px;margin-top:10px;overflow:hidden}
+.upload-progress .fill{height:100%;width:0%;background:linear-gradient(90deg,#00bfff,#00ffc8);transition:width .2s}
+.file-row{display:flex;justify-content:space-between;align-items:center;padding:9px 12px;border:1px solid rgba(0,191,255,0.08);border-radius:8px;margin-bottom:6px;background:rgba(0,191,255,0.03)}
+.file-row .fname{font-size:12px;color:#b9d4ec;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.file-row .fsize{font-family:'Courier New',monospace;font-size:9px;color:rgba(200,216,232,0.4);margin-left:10px}
+.file-row .fbtns{display:flex;gap:6px}
+.file-row .fbtns a,.file-row .fbtns button{padding:4px 10px;font-size:9px;letter-spacing:0.1em;text-transform:uppercase;border-radius:6px;text-decoration:none;font-family:'Courier New',monospace}
+.fbtns .dl{color:#00ffc8;border:1px solid rgba(0,255,200,0.3);background:transparent}
+.fbtns .rm{color:#ff6f93;border:1px solid rgba(255,80,120,0.3);background:transparent}
+.set-row{display:flex;justify-content:space-between;align-items:center;gap:14px;padding:11px 0;border-bottom:1px solid rgba(0,191,255,0.05)}
+.set-row:last-child{border-bottom:none}
+.set-row .lbl{font-size:12px;color:rgba(200,216,232,0.7)}
+.set-row .sub{font-size:9px;color:rgba(200,216,232,0.35);font-family:'Courier New',monospace;margin-top:2px}
+.set-row .ctl{display:flex;gap:8px;align-items:center;flex:0 0 auto}
+.set-row input[type=text],.set-row select,.set-row input[type=password]{padding:7px 10px;background:rgba(2,6,23,0.85);border:1px solid rgba(0,191,255,0.15);border-radius:6px;color:#d6e4f2;outline:none;font-size:12px;width:170px}
+.mini-btn{padding:7px 12px;font-size:9px;letter-spacing:0.1em;text-transform:uppercase;border-radius:6px;font-family:'Courier New',monospace;color:#aee2ff;background:rgba(0,150,255,0.1);border:1px solid rgba(0,191,255,0.28)}
+.mini-btn:hover{background:rgba(0,150,255,0.22)}
+.mini-btn.danger{color:#ff6f93;border-color:rgba(255,80,120,0.35)}
+.thread-row{display:flex;justify-content:space-between;padding:6px 0;font-family:'Courier New',monospace;font-size:10px;color:rgba(200,216,232,0.55)}
+.thread-row .ok{color:#00ffc8}
+.thread-row .down{color:#ff3355}
+.news-row{font-size:11px;color:rgba(200,216,232,0.6);padding:5px 0;border-bottom:1px dashed rgba(0,191,255,0.06)}
+
+/* ═══ Flights Globe ═════════════════════════════════════════════════════ */
+#tab-flights{background:#020617}
+.flights-wrap{position:absolute;inset:0}
+#globeEl{width:100%;height:100%}
+.flights-hud{position:absolute;top:12px;left:12px;z-index:12;padding:12px 14px;min-width:220px}
+.flights-hud .stat{font-family:'Courier New',monospace;font-size:10px;color:rgba(200,216,232,0.6);margin:3px 0}
+.flights-hud .stat b{color:#00ffc8}
+.flights-legend{position:absolute;bottom:14px;left:12px;z-index:12;padding:10px 14px;font-family:'Courier New',monospace;font-size:9px;color:rgba(200,216,232,0.5);letter-spacing:0.08em;display:flex;gap:14px;align-items:center}
+.flights-legend .sw{width:9px;height:9px;border-radius:50%;display:inline-block;margin-right:5px}
+.flight-popup{position:absolute;right:16px;top:14px;z-index:12;width:min(340px,92vw);padding:16px;display:none;max-height:calc(100% - 120px);overflow-y:auto}
+.flight-popup.show{display:block;animation:msgIn .25s ease}
+.flight-popup .fp-title{font-family:'Courier New',monospace;font-size:12px;letter-spacing:0.14em;color:#00bfff;text-transform:uppercase;margin-bottom:10px}
+.flight-popup .fp-row{display:flex;justify-content:space-between;padding:5px 0;font-size:12px;border-bottom:1px solid rgba(0,191,255,0.06)}
+.flight-popup .fp-row .l{color:rgba(200,216,232,0.4);font-size:10px;letter-spacing:0.08em;text-transform:uppercase}
+.flight-popup .fp-row .v{color:#d6e4f2;font-family:'Courier New',monospace;font-size:11px}
+.flight-popup .fp-route{display:flex;justify-content:space-between;align-items:center;padding:10px 0;font-family:'Courier New',monospace}
+.flight-popup .fp-route .ap{text-align:center}
+.flight-popup .fp-route .ap .code{font-size:18px;font-weight:700;color:#00ffc8;text-shadow:0 0 10px rgba(0,255,200,0.3)}
+.flight-popup .fp-route .ap .city{font-size:9px;color:rgba(200,216,232,0.5)}
+.flight-popup .fp-route .mid{color:rgba(0,191,255,0.4);font-size:18px;letter-spacing:4px}
+.flight-popup .fp-close{position:absolute;top:10px;right:12px;background:transparent;border:none;color:rgba(200,216,232,0.4);font-size:16px}
+.flight-popup .fp-close:hover{color:#fff}
+.flights-loading{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:rgba(0,191,255,0.4);font-family:'Courier New',monospace;font-size:11px;letter-spacing:0.2em}
+
+/* ═══ Command overlay / toast ═══════════════════════════════════════════ */
+.cmd-overlay{position:fixed;bottom:96px;left:50%;transform:translateX(-50%);z-index:45;opacity:0;pointer-events:none;transition:opacity 0.25s ease;width:min(420px,92vw)}
 .cmd-overlay.show{opacity:1;pointer-events:auto}
-.cmd-overlay input{width:100%;background:rgba(2,6,23,0.8);border:1px solid rgba(0,191,255,0.15);border-radius:8px;padding:10px 14px;font-family:'Courier New',monospace;font-size:12px;color:#c8d8e8;outline:none;backdrop-filter:blur(12px)}
-.cmd-overlay input:focus{border-color:rgba(0,191,255,0.35);box-shadow:0 0 20px rgba(0,191,255,0.06)}
-.cmd-overlay input::placeholder{color:rgba(200,216,232,0.15)}
-
-/* ── Toast ───────────────────────────────────────────────────── */
-.toast{position:fixed;bottom:60px;left:50%;transform:translateX(-50%) translateY(16px);z-index:30;padding:8px 16px;border-radius:6px;font-family:'Courier New',monospace;font-size:10px;color:rgba(200,216,232,0.5);background:rgba(2,6,23,0.7);border:1px solid rgba(0,191,255,0.08);opacity:0;transition:opacity 0.3s,transform 0.3s;pointer-events:none;white-space:nowrap}
+.cmd-overlay input{width:100%;background:rgba(2,6,23,0.92);border:1px solid rgba(0,191,255,0.2);border-radius:8px;padding:11px 14px;font-family:'Courier New',monospace;font-size:12px;color:#c8d8e8;outline:none}
+.cmd-overlay input:focus{border-color:rgba(0,191,255,0.4);box-shadow:0 0 20px rgba(0,191,255,0.08)}
+.toast{position:fixed;bottom:56px;left:50%;transform:translateX(-50%) translateY(16px);z-index:50;padding:8px 16px;border-radius:6px;font-family:'Courier New',monospace;font-size:10px;color:rgba(200,216,232,0.7);background:rgba(2,6,23,0.85);border:1px solid rgba(0,191,255,0.12);opacity:0;transition:opacity 0.3s,transform 0.3s;pointer-events:none;white-space:nowrap;max-width:92vw;overflow:hidden;text-overflow:ellipsis}
 .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
 
-/* ── Responsive tweaks ───────────────────────────────────────── */
+/* ═══ Responsive (mobile) ═══════════════════════════════════════════════ */
 @media(max-width:900px){
-  .left-panel{width:150px;left:10px;padding:12px 10px}
-  .right-panel{width:160px;right:10px;padding:12px 10px}
-  .bottom-panel{min-width:auto;width:90%;padding:12px 16px;gap:14px}
   .topbar .badges{display:none}
-  .centerpiece .ring-container{width:360px;height:360px}
+  .topbar .right-stats .date{display:none}
+  .tabbar{justify-content:flex-start}
+  .tab{padding:0 13px;font-size:9px}
+  .tab .lbl{display:none}
+  .tab .ic{font-size:15px}
+  .view{top:90px}
+  .home-left{width:140px;left:10px;padding:12px 10px}
+  .home-right{width:150px;right:10px;padding:12px 10px}
+  .home-bottom{min-width:auto;width:92%;padding:12px 14px;gap:12px;bottom:14px}
+  .home-bottom .item .val{font-size:9px}
+  .quick-actions{bottom:78px;flex-wrap:wrap;justify-content:center;width:94%}
+  .qa-btn{padding:6px 10px;font-size:8px}
+  .vision-grid{grid-template-columns:1fr}
+  .msg{max-width:94%}
+  .flights-hud{min-width:150px;padding:10px}
+  .flights-hud .stat{font-size:9px}
 }
 </style>
 </head>
 <body>
 
-<!-- ── Reactor Canvas ─────────────────────────────────────── -->
+<!-- ══ Reactor Canvas ═══════════════════════════════════════════════════ -->
 <canvas id="reactor"></canvas>
 
-<!-- ── Top Bar ─────────────────────────────────────────────── -->
+<!-- ══ Top Bar ═════════════════════════════════════════════════════════ -->
 <header class="topbar">
-  <div style="display:flex;align-items:center;gap:0">
-    <div class="brand">J.A.R.V.I.S <span>v3.0</span></div>
+  <div style="display:flex;align-items:center;gap:0;min-width:0">
+    <div class="brand">__ASSISTANT_NAME__ <span id="brandVersion">v4</span></div>
     <div class="badges">
       <span class="badge on">● online</span>
-      <span class="badge sec">secure</span>
-      <span class="badge">encrypted</span>
-      <span class="badge" id="status-badge" style="border-color:rgba(0,255,200,0.15);color:rgba(0,255,200,0.5)">ai active</span>
+      <span class="badge sec" id="encBadge">encrypted</span>
+      <span class="badge" id="status-badge">ai active</span>
     </div>
   </div>
   <div class="right-stats">
-    <span class="coord" id="session-id">SID: —</span>
+    <span id="session-id" style="color:rgba(0,191,255,0.35);font-size:9px">SID: —</span>
     <span class="divider"></span>
     <span class="date" id="date-display">—</span>
     <span class="clock" id="clock-display">--:--</span>
   </div>
 </header>
 
-<!-- ── Left Panel ──────────────────────────────────────────── -->
-<div class="left-panel glass" id="leftMetrics">
-  <div class="section-title">◈ system</div>
-  <div id="metricsList"></div>
-</div>
+<!-- ══ Tab Bar ══════════════════════════════════════════════════════════ -->
+<nav class="tabbar" id="tabbar">
+  <button class="tab active" data-tab="home"><span class="ic">◉</span><span class="lbl">Home</span></button>
+  <button class="tab" data-tab="chat"><span class="ic">✉</span><span class="lbl">Chat</span></button>
+  <button class="tab" data-tab="voice"><span class="ic">◈</span><span class="lbl">Voice</span></button>
+  <button class="tab" data-tab="vision"><span class="ic">◉</span><span class="lbl">Vision</span></button>
+  <button class="tab" data-tab="memory"><span class="ic">◆</span><span class="lbl">Memory</span></button>
+  <button class="tab" data-tab="files"><span class="ic">▣</span><span class="lbl">Files</span></button>
+  <button class="tab" data-tab="settings"><span class="ic">⚙</span><span class="lbl">Settings</span></button>
+  <button class="tab" data-tab="flights"><span class="ic">✈</span><span class="lbl">Flights</span></button>
+</nav>
 
-<!-- ── Right Panel ─────────────────────────────────────────── -->
-<div class="right-panel glass">
-  <div class="section-title">◈ diagnostics</div>
-  <div class="log-container" id="logContainer">
-    <div class="line"><span class="ts">[00:00:00]</span><span class="tag ok">♦</span> system initialized</div>
+<!-- ══ Home ═════════════════════════════════════════════════════════════ -->
+<section class="view active" id="tab-home">
+  <div class="home-left glass">
+    <div class="section-title">◈ system</div>
+    <div id="metricsList"></div>
   </div>
-  <div class="section-title" style="margin-top:10px">◈ audio</div>
-  <div class="waveform-box"><canvas id="waveform"></canvas></div>
-</div>
+  <div class="home-right glass">
+    <div class="section-title">◈ diagnostics</div>
+    <div class="log-container" id="logContainer"></div>
+    <div class="section-title" style="margin-top:10px">◈ audio</div>
+    <div class="waveform-box"><canvas id="waveform"></canvas></div>
+  </div>
+  <div class="quick-actions">
+    <button class="qa-btn" onclick="sendText('what is the weather like today?')">Weather</button>
+    <button class="qa-btn" onclick="sendText('fetch the latest news headlines')">News</button>
+    <button class="qa-btn" onclick="switchTab('vision')">Screenshot</button>
+    <button class="qa-btn" onclick="switchTab('flights')">Flights</button>
+    <button class="qa-btn" onclick="sendText('describe your capabilities')">Capabilities</button>
+  </div>
+  <div class="home-bottom glass">
+    <div class="item"><span class="lbl">mission</span><span class="val" id="missionVal">ASSISTANCE</span></div>
+    <div class="item"><span class="lbl">state</span><span class="val highlight" id="stateVal">CONNECTING</span></div>
+    <div class="item"><span class="lbl">uptime</span><span class="val highlight" id="uptimeVal">00:00:00</span></div>
+    <div class="item"><span class="lbl">progress</span><span class="val" id="progressVal">—</span></div>
+    <div class="bottom-progress" id="bottomProgress"></div>
+  </div>
+</section>
 
-<!-- ── Bottom Mission Panel ────────────────────────────────── -->
-<div class="bottom-panel glass">
-  <div class="item"><span class="lbl">mission</span><span class="val" id="missionVal">ASSISTANCE</span></div>
-  <div class="item"><span class="lbl">target</span><span class="val" id="targetVal">—</span></div>
-  <div class="item"><span class="lbl">uptime</span><span class="val highlight" id="uptimeVal">00:00:00</span></div>
-  <div class="item"><span class="lbl">progress</span><span class="val" id="progressVal">—</span></div>
-  <div class="bottom-progress" id="bottomProgress"></div>
-</div>
+<!-- ══ Chat ═════════════════════════════════════════════════════════════ -->
+<section class="view" id="tab-chat">
+  <div class="chat-wrap">
+    <div class="chat-status" id="chatStatus">CONNECTING…</div>
+    <div class="chat-messages" id="chatMessages"></div>
+    <div class="chat-chips">
+      <button class="chip" onclick="sendText('search the web for latest technology news')">Search web</button>
+      <button class="chip" onclick="sendText('check the system status')">System status</button>
+      <button class="chip" onclick="sendText('set a reminder for me')">Reminder</button>
+      <button class="chip" onclick="sendText('look at my screen and describe what you see')">Screen vision</button>
+    </div>
+    <div class="chat-input-bar">
+      <input id="chatInput" type="text" placeholder="message the assistant… ⏎" spellcheck="false">
+      <button onclick="sendChat()">Send</button>
+    </div>
+  </div>
+</section>
 
-<!-- ── Command Input ───────────────────────────────────────── -->
+<!-- ══ Voice ════════════════════════════════════════════════════════════ -->
+<section class="view" id="tab-voice">
+  <div class="voice-wrap">
+    <div class="mic-ring" id="micRing" onclick="toggleMic()">
+      <span class="mic-ic" id="micIc">◈</span>
+    </div>
+    <div class="voice-meter" id="voiceMeter"></div>
+    <div class="voice-mode-row">
+      <label><input type="checkbox" id="pttMode"> Push-to-talk (hold)</label>
+    </div>
+    <button class="v-btn" id="interruptBtn" onclick="interrupt()">Interrupt</button>
+    <div class="voice-hint" id="voiceHint">Microphone off. Tap the ring to talk to the assistant from the browser.<br>Assistant replies play through these speakers.</div>
+  </div>
+</section>
+
+<!-- ══ Vision ═══════════════════════════════════════════════════════════ -->
+<section class="view" id="tab-vision">
+  <div class="vision-grid">
+    <div class="vision-col glass">
+      <h3>◈ desktop</h3>
+      <div class="vision-btns">
+        <button class="mini-btn" onclick="grabScreenshot('screen')">Capture screen</button>
+        <button class="mini-btn" onclick="sendText('look at my screen and describe what you see')">Ask Gemini</button>
+      </div>
+      <div class="vision-preview" id="screenPreview"><span class="ph">click “Capture screen” to preview the desktop</span></div>
+    </div>
+    <div class="vision-col glass">
+      <h3>◈ webcam (this device)</h3>
+      <div class="vision-btns">
+        <button class="mini-btn" onclick="toggleWebcam()" id="camBtn">Start camera</button>
+        <button class="mini-btn" onclick="snapFrame()">Send frame to Gemini</button>
+      </div>
+      <div class="vision-preview" id="camPreview"><span class="ph">camera preview appears here</span></div>
+    </div>
+  </div>
+</section>
+
+<!-- ══ Memory ═══════════════════════════════════════════════════════════ -->
+<section class="view" id="tab-memory">
+  <div class="panel-wrap" style="padding:16px">
+    <div class="cat-chips" id="catChips"></div>
+    <div class="mem-add">
+      <input id="memKey" placeholder="key (e.g. favorite color)">
+      <input id="memVal" placeholder="value (e.g. blue)">
+      <select id="memCat"></select>
+      <button class="mini-btn" onclick="addMemory()">Save</button>
+    </div>
+    <div id="memList" style="overflow-y:auto;flex:1"></div>
+  </div>
+</section>
+
+<!-- ══ Files ════════════════════════════════════════════════════════════ -->
+<section class="view" id="tab-files">
+  <div class="panel-wrap" style="padding:16px">
+    <div class="dropzone" id="dropzone">Drag &amp; drop files here, or click to browse</div>
+    <input type="file" id="fileInput" multiple style="display:none">
+    <div class="upload-progress"><div class="upload-progress"><div class="fill" id="uploadFill"></div></div></div>
+    <div id="fileList" style="overflow-y:auto;flex:1;margin-top:10px"></div>
+  </div>
+</section>
+
+<!-- ══ Settings ═════════════════════════════════════════════════════════ -->
+<section class="view" id="tab-settings">
+  <div class="panel-wrap" style="padding:16px;overflow-y:auto">
+    <div class="set-row">
+      <div><div class="lbl">Assistant name</div><div class="sub" id="asstSub">—</div></div>
+      <div class="ctl"><input type="text" id="cfgAsst" style="width:150px"></div>
+    </div>
+    <div class="set-row">
+      <div><div class="lbl">Theme accent</div><div class="sub">applies to the desktop HUD</div></div>
+      <div class="ctl"><input type="text" id="cfgColor" value="#00bfff" style="width:120px"><button class="mini-btn" onclick="saveConfig()">Apply</button></div>
+    </div>
+    <div class="set-row">
+      <div><div class="lbl">Language</div><div class="sub">assistant conversation language</div></div>
+      <div class="ctl"><select id="cfgLang"><option value="en">English</option><option value="ar">العربية</option><option value="tr">Türkçe</option><option value="de">Deutsch</option><option value="es">Español</option><option value="fr">Français</option></select></div>
+    </div>
+    <div class="set-row">
+      <div><div class="lbl">Mute assistant</div><div class="sub">stops desktop + web voice output</div></div>
+      <div class="ctl"><button class="mini-btn" id="muteBtn" onclick="toggleMute()">—</button></div>
+    </div>
+    <div class="set-row">
+      <div><div class="lbl">Ambient flights globe</div><div class="sub">auto-switch Home → globe when idle</div></div>
+      <div class="ctl"><button class="mini-btn" id="ambientBtn" onclick="toggleAmbient()">off</button></div>
+    </div>
+    <div class="set-row">
+      <div><div class="lbl">Notifications</div><div class="sub">browser alerts when the assistant speaks first</div></div>
+      <div class="ctl"><button class="mini-btn" onclick="askNotifyPerm()">Enable</button></div>
+    </div>
+    <div class="set-row">
+      <div><div class="lbl">Dashboard password</div><div class="sub">protects this web dashboard</div></div>
+      <div class="ctl"><input type="password" id="pwInput" placeholder="new password"><button class="mini-btn" onclick="setPassword()">Set</button></div>
+    </div>
+    <div class="set-row">
+      <div><div class="lbl">Revoke remembered devices</div><div class="sub">forget all QR auto-login devices</div></div>
+      <div class="ctl"><button class="mini-btn danger" onclick="revokeDevices()">Revoke</button></div>
+    </div>
+    <div class="set-row">
+      <div><div class="lbl">RTL layout</div><div class="sub">right-to-left interface</div></div>
+      <div class="ctl"><button class="mini-btn" id="rtlBtn" onclick="toggleRTL()">off</button></div>
+    </div>
+    <div class="section-title" style="margin-top:16px">◈ background threads</div>
+    <div id="threadList"></div>
+    <div class="section-title" style="margin-top:16px">◈ news status</div>
+    <div id="newsList"></div>
+  </div>
+</section>
+
+<!-- ══ Flights ══════════════════════════════════════════════════════════ -->
+<section class="view" id="tab-flights">
+  <div class="flights-wrap">
+    <div class="flights-loading" id="flightsLoading">LOADING GLOBE…</div>
+    <div id="globeEl"></div>
+    <div class="flights-hud glass">
+      <div class="section-title">◈ live flights</div>
+      <div class="stat">Aircraft: <b id="flCount">—</b></div>
+      <div class="stat">Source: <b>OpenSky (free)</b></div>
+      <div class="stat" id="flUpdated">Updated: —</div>
+      <div style="display:flex;gap:6px;margin-top:8px">
+        <button class="mini-btn" onclick="pollFlights(true)">Refresh</button>
+        <button class="mini-btn" id="arcBtn" onclick="toggleArcs()">Arcs: on</button>
+        <button class="mini-btn" onclick="resetGlobeView()">Home view</button>
+      </div>
+    </div>
+    <div class="flights-legend glass">
+      <span><span class="sw" style="background:#00ffc8;box-shadow:0 0 6px #00ffc8"></span>Aircraft</span>
+      <span><span class="sw" style="background:#00bfff;box-shadow:0 0 6px #00bfff"></span>Route arc</span>
+    </div>
+    <div class="flight-popup glass" id="flightPopup">
+      <button class="fp-close" onclick="closePopup()">×</button>
+      <div class="fp-title" id="fpTitle">Flight</div>
+      <div class="fp-route">
+        <div class="ap"><div class="code" id="fpDepCode">—</div><div class="city" id="fpDepCity">—</div></div>
+        <div class="mid">✦─────✈─────✦</div>
+        <div class="ap"><div class="code" id="fpArrCode">—</div><div class="city" id="fpArrCity">—</div></div>
+      </div>
+      <div id="fpRows"></div>
+    </div>
+  </div>
+</section>
+
+<!-- ══ Command overlay & toast ══════════════════════════════════════════ -->
 <div class="cmd-overlay" id="cmdOverlay">
-  <input type="text" id="cmdInput" placeholder="type a command...  ⏎" spellcheck="false">
+  <input type="text" id="cmdInput" placeholder="type a command… ⏎" spellcheck="false">
 </div>
-
-<!-- ── Toast ───────────────────────────────────────────────── -->
 <div class="toast" id="toast"></div>
 
 <script>
-// ════════════════════════════════════════════════════════════════
-// 1. REACTOR — Full Canvas Engine
-// ════════════════════════════════════════════════════════════════
-const canvas = document.getElementById('reactor');
-const ctx = canvas.getContext('2d');
-let W, H, cx, cy, R;
+/* ═══════════════════════════════════════════════════════════════════════
+   J.A.R.V.I.S Command Deck — full web client
+   ═══════════════════════════════════════════════════════════════════════ */
 
-function resize() {
-  W = canvas.width = window.innerWidth;
-  H = canvas.height = window.innerHeight;
-  cx = W / 2; cy = H / 2;
-  R = Math.min(W, H) * 0.28;
-  if (R > 250) R = 250;
+// ── token / state ────────────────────────────────────────────────────────
+const token = sessionStorage.getItem('jarvis_token') || '';
+const AUTH = { 'Authorization': 'Bearer ' + token };
+const MEM_CATS = ['identity','preferences','projects','relationships','wishes','notes'];
+let state = 'CONNECTING';
+let muted = false;
+let ambientOn = localStorage.getItem('jarvis_ambient') === '1';
+let currentMemCat = 'all';
+
+function esc(s){ return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
+
+/* ── tabs ───────────────────────────────────────────────────────────────── */
+function switchTab(name){
+  document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
+  document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+  const sec = document.getElementById('tab-' + name);
+  if (sec) sec.classList.add('active');
+  const tb = document.querySelector('.tab[data-tab="' + name + '"]');
+  if (tb) tb.classList.add('active');
+  window.dispatchEvent(new CustomEvent('tabchange', { detail: name }));
+  if (name === 'flights') initFlights();
+  if (name === 'memory') loadMemory();
+  if (name === 'files') loadFiles();
+  if (name === 'settings') loadConfig();
 }
-window.addEventListener('resize', resize);
-resize();
+document.getElementById('tabbar').addEventListener('click', e => {
+  const tab = e.target.closest('.tab'); if (tab) switchTab(tab.dataset.tab);
+});
 
-// ── Particle Sphere ─────────────────────────────────────────
-const PARTICLE_COUNT = 1200;
-const particles = [];
-const ringData = [];
-
-function initParticles() {
-  particles.length = 0;
-  for (let i = 0; i < PARTICLE_COUNT; i++) {
-    const theta = Math.random() * Math.PI * 2;
-    const phi = Math.acos(2 * Math.random() - 1);
-    const radius = 0.3 + Math.random() * 0.7; // normalized 0.3-1.0
-    const baseR = radius;
-    const speed = 0.0003 + Math.random() * 0.0004;
-    const phase = Math.random() * Math.PI * 2;
-    const size = 0.6 + Math.random() * 1.8;
-    const axisAngle = Math.random() * Math.PI * 2;
-    const axisTilt = Math.random() * 0.5 + 0.25; // tilt from vertical
-    const dir = Math.random() > 0.5 ? 1 : -1;
-    particles.push({ theta, phi, baseR, speed, phase, size, axisAngle, axisTilt, dir });
-  }
+/* ── REST helper ────────────────────────────────────────────────────────── */
+async function api(path, opts = {}){
+  const o = { headers: Object.assign({}, AUTH, opts.headers || {}), ...opts };
+  const r = await fetch(path, o);
+  if (r.status === 401) { location.href = '/login'; throw new Error('unauthorized'); }
+  return r.json();
 }
-initParticles();
 
-// ── Rings ───────────────────────────────────────────────────
-function initRings() {
-  ringData.length = 0;
-  const configs = [
-    { r: 0.45, w: 1.0, dash: [], speed: -0.002, alpha: 0.25, label: 'ring1' },
-    { r: 0.55, w: 0.6, dash: [3,8], speed: 0.003, alpha: 0.18, label: 'ring2' },
-    { r: 0.63, w: 0.6, dash: [1,5], speed: -0.004, alpha: 0.15, label: 'ring3' },
-    { r: 0.72, w: 1.2, dash: [], speed: 0.0015, alpha: 0.12, label: 'ring4' },
-    { r: 0.78, w: 0.5, dash: [2,12], speed: -0.001, alpha: 0.10, label: 'ring5' },
-    { r: 0.85, w: 1.0, dash: [], speed: 0.0025, alpha: 0.08, label: 'ring6' },
-    { r: 0.92, w: 0.4, dash: [1,6], speed: -0.003, alpha: 0.06, label: 'ring7' },
-  ];
-  let angle = 0;
-  for (const cfg of configs) {
-    const ticks = [];
-    const tickCount = Math.floor(36 + cfg.r * 40);
-    for (let i = 0; i < tickCount; i++) {
-      const a = (i / tickCount) * Math.PI * 2;
-      const dotSize = 0.5 + Math.random() * 1.0;
-      const dotAlpha = 0.1 + Math.random() * 0.3;
-      ticks.push({ angle: a, size: dotSize, alpha: dotAlpha });
+/* ── WebSocket bridge ───────────────────────────────────────────────────── */
+const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+let ws = null;
+function connectWS(){
+  if (!token) { document.getElementById('session-id').textContent = 'NO TOKEN'; return; }
+  ws = new WebSocket(wsProto + '//' + location.host + '/ws?token=' + encodeURIComponent(token));
+  ws.onopen = () => {
+    addLog('WebSocket connected', 'ok');
+    document.getElementById('session-id').textContent = 'SID: ' + token.slice(0, 8);
+    ws.send(JSON.stringify({ type: 'get_chat_history' }));
+  };
+  ws.onclose = () => { addLog('WebSocket disconnected', 'err'); setTimeout(connectWS, 3000); };
+  ws.onmessage = ev => { try { handleMessage(JSON.parse(ev.data)); } catch (e) {} };
+}
+function handleMessage(msg){
+  switch (msg.type) {
+    case 'system_metrics': {
+      if (msg.cpu !== undefined) setMetric('cpu', Math.round(msg.cpu) + '%', msg.cpu, msg.cpu > 80 ? 'crit' : msg.cpu > 55 ? 'warn' : '');
+      if (msg.ram !== undefined) setMetric('mem', Math.round(msg.ram) + '%', msg.ram, msg.ram > 80 ? 'crit' : msg.ram > 55 ? 'warn' : '');
+      if (msg.gpu !== undefined) setMetric('gpu', Math.round(msg.gpu) + '%', msg.gpu);
+      if (msg.latency !== undefined) setMetric('lat', (msg.latency * 1000).toFixed(0) + 'ms', Math.min(100, msg.latency * 200));
+      if (msg.temp !== undefined) setMetric('tmp', Math.round(msg.temp) + '°C', Math.min(100, msg.temp / 1.2));
+      break;
     }
-    ringData.push({ ...cfg, ticks, angle: 0 });
-    angle += 0.3;
+    case 'log':
+      if (msg.speaker === 'user') addChatMessage('user', msg.text, msg.ts);
+      else if (msg.speaker === 'jarvis') addChatMessage('jarvis', msg.text, msg.ts);
+      break;
+    case 'sys':
+      addChatMessage('sys', msg.text, msg.ts);
+      addLog(msg.text, 'sys');
+      break;
+    case 'status':
+    case 'state': {
+      const st = (msg.state || msg.view || '').toUpperCase();
+      if (st) setState(st);
+      break;
+    }
+    case 'tool_call':
+      if (msg.state === 'start') addToolLine(msg.name, 'start');
+      else addToolLine(msg.name, 'done');
+      break;
+    case 'chat_history':
+      msg.history.forEach(h => {
+        if (h.type === 'log' && h.speaker === 'user') addChatMessage('user', h.text, h.ts);
+        else if (h.type === 'log' && h.speaker === 'jarvis') addChatMessage('jarvis', h.text, h.ts);
+        else if (h.type === 'sys') addChatMessage('sys', h.text, h.ts);
+      });
+      break;
+    case 'file_received':
+      showToast('File received: ' + msg.name);
+      if (document.getElementById('tab-files').classList.contains('active')) loadFiles();
+      break;
+    case 'memory': renderMemory(msg.entries); break;
+    case 'threads': renderThreads(msg.threads); break;
+    case 'news_status': renderNews(msg); break;
+    case 'password_set':
+      showToast(msg.ok ? 'Password set.' : 'Password failed: ' + (msg.error || ''), 5000);
+      break;
   }
 }
-initRings();
-
-// ── Scanner ─────────────────────────────────────────────────
-const scanner = {
-  angle: 0,
-  speed: 0.004,
-  markers: [],
-  trail: [],
-};
-function initScanner() {
-  scanner.markers.length = 0;
-  for (let i = 0; i < 160; i++) {
-    const a = (i / 160) * Math.PI * 2;
-    scanner.markers.push({
-      angle: a,
-      alpha: 0.05 + Math.random() * 0.08,
-      size: 0.3 + Math.random() * 0.6,
-    });
+function setState(st){
+  state = st;
+  document.getElementById('stateVal').textContent = st;
+  document.getElementById('status-badge').textContent = st.toLowerCase();
+  document.getElementById('chatStatus').textContent = 'ASSISTANT · ' + st;
+  if (ambientOn && st === 'SLEEPING' && document.getElementById('tab-home').classList.contains('active')) {
+    scheduleAmbient();
+  } else {
+    cancelAmbient();
   }
 }
-initScanner();
+function sendWS(obj){ if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj)); }
 
-// ── Pulse Waves ─────────────────────────────────────────────
-const pulses = [];
-let pulseTimer = 0;
-
-// ── Floating BG Particles ───────────────────────────────────
-const bgParticles = [];
-function initBGParticles() {
-  bgParticles.length = 0;
-  for (let i = 0; i < 50; i++) {
-    bgParticles.push({
-      x: Math.random() * W, y: Math.random() * H,
-      vx: (Math.random() - 0.5) * 0.15,
-      vy: -0.05 - Math.random() * 0.1,
-      size: 0.5 + Math.random() * 1.5,
-      alpha: 0.02 + Math.random() * 0.06,
-      phase: Math.random() * Math.PI * 2,
-    });
-  }
+/* ── send text (chat or overlay) ────────────────────────────────────────── */
+function sendText(t){
+  const text = (t || '').trim(); if (!text) return;
+  addChatMessage('user', text);
+  sendWS({ type: 'command', text });
 }
-initBGParticles();
-
-// ── Draw reactor frame ──────────────────────────────────────
-let frame = 0;
-
-function drawReactor() {
-  frame++;
-  const r = R;
-  if (r < 10) return;
-
-  ctx.clearRect(0, 0, W, H);
-
-  // ── BG grid (animated) ────────────────────────────────────
-  const gridOffset = (frame * 0.08) % 40;
-  ctx.save();
-  ctx.globalAlpha = 0.025;
-  ctx.strokeStyle = '#00bfff';
-  ctx.lineWidth = 0.5;
-  for (let x = gridOffset; x < W; x += 40) {
-    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke();
-  }
-  for (let y = gridOffset; y < H; y += 40) {
-    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke();
-  }
-  ctx.restore();
-
-  // ── Floating BG particles ─────────────────────────────────
-  for (const p of bgParticles) {
-    p.x += p.vx; p.y += p.vy;
-    if (p.y < -10) { p.y = H + 10; p.x = Math.random() * W; }
-    if (p.x < -10) p.x = W + 10;
-    if (p.x > W + 10) p.x = -10;
-    const twinkle = Math.sin(frame * 0.02 + p.phase) * 0.5 + 0.5;
-    const a = p.alpha * (0.5 + twinkle * 0.5);
-    ctx.beginPath();
-    ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
-    ctx.fillStyle = `rgba(0,191,255,${a.toFixed(3)})`;
-    ctx.fill();
-  }
-
-  // ── Pulse waves ───────────────────────────────────────────
-  pulseTimer += 0.016;
-  if (pulseTimer > 4.8) {
-    pulseTimer = 0;
-    pulses.push({ radius: 0, alpha: 0.5 });
-  }
-  for (let i = pulses.length - 1; i >= 0; i--) {
-    const pw = pulses[i];
-    pw.radius += 2.2;
-    pw.alpha *= 0.985;
-    if (pw.alpha < 0.005 || pw.radius > r * 1.8) {
-      pulses.splice(i, 1); continue;
-    }
-    ctx.beginPath();
-    ctx.arc(cx, cy, pw.radius, 0, Math.PI * 2);
-    ctx.strokeStyle = `rgba(0,191,255,${pw.alpha.toFixed(3)})`;
-    ctx.lineWidth = 1.5;
-    ctx.stroke();
-  }
-
-  ctx.save();
-  ctx.translate(cx, cy);
-
-  // ── Breathing ─────────────────────────────────────────────
-  const breathPhase = Math.sin(frame * 0.008) * 0.5 + 0.5; // 4s cycle
-  // ease-in-out
-  const breath = breathPhase < 0.5
-    ? 2 * breathPhase * breathPhase
-    : 1 - Math.pow(-2 * breathPhase + 2, 2) / 2;
-  const breatheScale = 0.88 + breath * 0.12;
-
-  // ── Rotation ──────────────────────────────────────────────
-  const rotY = frame * 0.0012;
-  const rotX = frame * 0.0006;
-
-  // ── 1) Energy Core ─────────────────────────────────────────
-  const corePulse = Math.sin(frame * 0.03) * 0.5 + 0.5;
-  const coreR = r * 0.10 * breatheScale;
-  const coreGlow = 0.7 + corePulse * 0.3;
-
-  // Outer glow
-  const grad = ctx.createRadialGradient(0, 0, 0, 0, 0, coreR * 3);
-  grad.addColorStop(0, `rgba(0,191,255,${(0.15 * coreGlow).toFixed(3)})`);
-  grad.addColorStop(0.4, `rgba(0,255,255,${(0.06 * coreGlow).toFixed(3)})`);
-  grad.addColorStop(1, 'rgba(0,191,255,0)');
-  ctx.beginPath();
-  ctx.arc(0, 0, coreR * 3, 0, Math.PI * 2);
-  ctx.fillStyle = grad;
-  ctx.fill();
-
-  // Core body
-  const coreGrad = ctx.createRadialGradient(0, 0, 0, 0, 0, coreR);
-  coreGrad.addColorStop(0, `rgba(255,255,255,${(0.9 * coreGlow).toFixed(3)})`);
-  coreGrad.addColorStop(0.3, `rgba(0,255,255,${(0.6 * coreGlow).toFixed(3)})`);
-  coreGrad.addColorStop(0.7, `rgba(0,191,255,${(0.4 * coreGlow).toFixed(3)})`);
-  coreGrad.addColorStop(1, `rgba(0,100,200,${(0.15 * coreGlow).toFixed(3)})`);
-  ctx.beginPath();
-  ctx.arc(0, 0, coreR, 0, Math.PI * 2);
-  ctx.fillStyle = coreGrad;
-  ctx.fill();
-
-  // Core bloom
-  ctx.shadowColor = '#00bfff';
-  ctx.shadowBlur = 40 * coreGlow;
-  ctx.beginPath();
-  ctx.arc(0, 0, coreR * 0.6, 0, Math.PI * 2);
-  ctx.fillStyle = `rgba(255,255,255,${(0.3 * coreGlow).toFixed(3)})`;
-  ctx.fill();
-  ctx.shadowBlur = 0;
-
-  // ── 2) Particle Cloud ──────────────────────────────────────
-  const sphereR = r * 0.55 * breatheScale;
-
-  for (const p of particles) {
-    // 3D position with breathing + rotation
-    const rad = p.baseR * sphereR;
-    const theta = p.theta + frame * p.speed * p.dir + Math.sin(frame * 0.005 + p.phase) * 0.02;
-    const phi = p.phi + Math.cos(frame * 0.004 + p.phase) * 0.01;
-
-    // 3D coords
-    let x = rad * Math.sin(phi) * Math.cos(theta);
-    let y = rad * Math.cos(phi);
-    let z = rad * Math.sin(phi) * Math.sin(theta);
-
-    // Rotate Y
-    const cosY = Math.cos(rotY), sinY = Math.sin(rotY);
-    let x1 = x * cosY - z * sinY;
-    let z1 = x * sinY + z * cosY;
-    x = x1; z = z1;
-
-    // Rotate X
-    const cosX = Math.cos(rotX), sinX = Math.sin(rotX);
-    let y1 = y * cosX - z * sinX;
-    z = y * sinX + z * cosX;
-    y = y1;
-
-    // Perspective
-    const perspective = 600;
-    const scale = perspective / (perspective + z);
-    const px = x * scale;
-    const py = y * scale;
-    const depthAlpha = (z + sphereR) / (sphereR * 2);
-
-    // Breath proximity to core
-    const distFromCenter = Math.sqrt(x * x + y * y + z * z) / sphereR;
-    const innerGlow = 1.0 - Math.min(1, distFromCenter);
-
-    const alpha = (0.08 + 0.25 * (1 - depthAlpha) + 0.15 * innerGlow) * (0.8 + breath * 0.2);
-    const sz = p.size * scale * (0.4 + innerGlow * 0.6);
-
-    ctx.beginPath();
-    ctx.arc(px, py, sz, 0, Math.PI * 2);
-    const bright = 0.3 + 0.7 * (1 - depthAlpha);
-    ctx.fillStyle = `rgba(0,${Math.floor(200 * bright)},255,${alpha.toFixed(3)})`;
-    ctx.fill();
-
-    // Tiny bright highlight on some
-    if (p.size > 1.8 && depthAlpha < 0.5) {
-      ctx.beginPath();
-      ctx.arc(px, py, sz * 0.3, 0, Math.PI * 2);
-      ctx.fillStyle = `rgba(255,255,255,${(alpha * 0.4).toFixed(3)})`;
-      ctx.fill();
-    }
-  }
-
-  // ── 3) Circular Rings ─────────────────────────────────────
-  for (const ring of ringData) {
-    ring.angle += ring.speed;
-    const ringRadius = ring.r * r * breatheScale;
-    const a = ring.alpha * (0.6 + 0.4 * (1 - breatheScale));
-
-    ctx.save();
-    ctx.globalAlpha = a;
-    ctx.strokeStyle = '#00bfff';
-    ctx.lineWidth = ring.w;
-    ctx.setLineDash(ring.dash);
-    ctx.beginPath();
-    ctx.arc(0, 0, ringRadius, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.setLineDash([]);
-    ctx.restore();
-
-    // Ticks on rings with dots
-    if (ring.ticks && ring.ticks.length > 0) {
-      for (const tick of ring.ticks) {
-        const tickAngle = tick.angle + ring.angle;
-        const tx = ringRadius * Math.cos(tickAngle);
-        const ty = ringRadius * Math.sin(tickAngle);
-        const tickAlpha = tick.alpha * a;
-        ctx.beginPath();
-        ctx.arc(tx, ty, tick.size, 0, Math.PI * 2);
-        ctx.fillStyle = `rgba(150,230,255,${tickAlpha.toFixed(3)})`;
-        ctx.fill();
-      }
-    }
-
-    // Moving dot on some rings
-    if (ring.label === 'ring1' || ring.label === 'ring4') {
-      const dotAngle = ring.angle * 2.3;
-      const dx = ringRadius * Math.cos(dotAngle);
-      const dy = ringRadius * Math.sin(dotAngle);
-      ctx.beginPath();
-      ctx.arc(dx, dy, 2.5, 0, Math.PI * 2);
-      ctx.fillStyle = `rgba(255,255,255,${(a * 0.8).toFixed(3)})`;
-      ctx.shadowColor = '#00bfff';
-      ctx.shadowBlur = 8;
-      ctx.fill();
-      ctx.shadowBlur = 0;
-    }
-  }
-
-  // ── 4) Outer Scanner Ring ──────────────────────────────────
-  scanner.angle += scanner.speed;
-  const scanR = r * 0.95 * breatheScale;
-
-  // Scanner markers
-  for (const m of scanner.markers) {
-    const ma = m.angle + scanner.angle * 0.2;
-    const mx = scanR * Math.cos(ma);
-    const my = scanR * Math.sin(ma);
-    const mAlpha = m.alpha * (0.5 + 0.5 * Math.sin(frame * 0.01 + ma));
-    ctx.beginPath();
-    ctx.arc(mx, my, m.size, 0, Math.PI * 2);
-    ctx.fillStyle = `rgba(180,230,255,${mAlpha.toFixed(3)})`;
-    ctx.fill();
-  }
-
-  // Scanner scan line (bright beam)
-  const scanAngle = scanner.angle * 3;
-  ctx.save();
-  ctx.shadowColor = '#00ffff';
-  ctx.shadowBlur = 20;
-  ctx.beginPath();
-  ctx.moveTo(0, 0);
-  ctx.arc(0, 0, scanR, scanAngle - 0.03, scanAngle + 0.03);
-  ctx.closePath();
-  const scanGrad = ctx.createRadialGradient(0, 0, 0, 0, 0, scanR);
-  scanGrad.addColorStop(0, 'rgba(0,255,255,0.08)');
-  scanGrad.addColorStop(0.8, 'rgba(0,255,255,0.02)');
-  scanGrad.addColorStop(1, 'rgba(0,255,255,0)');
-  ctx.fillStyle = scanGrad;
-  ctx.fill();
-  ctx.shadowBlur = 0;
-  ctx.restore();
-
-  // Scan bright edge
-  const sdx = scanR * Math.cos(scanAngle);
-  const sdy = scanR * Math.sin(scanAngle);
-  ctx.beginPath();
-  ctx.arc(sdx, sdy, 3, 0, Math.PI * 2);
-  ctx.fillStyle = `rgba(0,255,255,${(0.4 + 0.3 * Math.sin(frame * 0.05)).toFixed(3)})`;
-  ctx.shadowColor = '#00ffff';
-  ctx.shadowBlur = 25;
-  ctx.fill();
-  ctx.shadowBlur = 0;
-
-  // Scanner thin line
-  ctx.beginPath();
-  ctx.moveTo(0, 0);
-  ctx.lineTo(sdx, sdy);
-  ctx.strokeStyle = `rgba(0,255,255,${(0.04 + 0.02 * Math.sin(frame * 0.05)).toFixed(3)})`;
-  ctx.lineWidth = 0.5;
-  ctx.stroke();
-
-  ctx.restore();
-
-  requestAnimationFrame(drawReactor);
+function sendChat(){
+  const inp = document.getElementById('chatInput');
+  const val = inp.value.trim();
+  if (!val) return;
+  sendText(val);
+  inp.value = '';
 }
 
-drawReactor();
+/* ── chat rendering ─────────────────────────────────────────────────────── */
+function addChatMessage(role, text, ts){
+  if (!text) return;
+  const box = document.getElementById('chatMessages');
+  const el = document.createElement('div');
+  if (role === 'sys') { el.className = 'sys-line'; el.textContent = '— ' + text + ' —'; }
+  else {
+    el.className = 'msg ' + role;
+    el.innerHTML = '<div class="bubble">' + renderMD(text) + '</div>' +
+      '<div class="meta">' + fmtTs(ts) + '</div>';
+  }
+  box.appendChild(el);
+  while (box.children.length > 300) box.removeChild(box.firstChild);
+  box.scrollTop = box.scrollHeight;
+  if (role === 'jarvis' && document.hidden) notify(text);
+}
+function addToolLine(name, state){
+  const box = document.getElementById('chatMessages');
+  const el = document.createElement('div');
+  el.className = 'tool-line';
+  if (state === 'start') { el.innerHTML = '<span class="dot"></span> ' + esc(name) + ' …'; }
+  else { el.innerHTML = '✓ ' + esc(name); }
+  box.appendChild(el);
+  box.scrollTop = box.scrollHeight;
+}
+function renderMD(t){
+  let s = esc(t);
+  s = s.replace(/```([\s\S]*?)```/g, (m, c) => '<pre>' + c + '</pre>');
+  s = s.replace(/`([^`]+)`/g, '<code>$1</code>');
+  s = s.replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>');
+  s = s.replace(/\*([^*]+)\*/g, '<i>$1</i>');
+  s = s.replace(/(https?:\/\/[^\s<]+)/g, '<a href="$1" target="_blank">$1</a>');
+  return s;
+}
+function fmtTs(iso){
+  if (!iso) return '';
+  try {
+    const d = new Date(iso);
+    return [d.getHours(), d.getMinutes()].map(n => String(n).padStart(2, '0')).join(':');
+  } catch (e) { return ''; }
+}
 
-// ════════════════════════════════════════════════════════════════
-// 2. CLOCK
-// ════════════════════════════════════════════════════════════════
-function pad(n) { return n.toString().padStart(2, '0'); }
-
-function updateClock() {
+/* ── logs / metrics / waveform (home) ───────────────────────────────────── */
+const logEl = document.getElementById('logContainer');
+let logCount = 0;
+function addLog(text, tag){
   const now = new Date();
-  document.getElementById('clock-display').textContent =
-    pad(now.getHours()) + ':' + pad(now.getMinutes()) + ':' + pad(now.getSeconds());
-  document.getElementById('date-display').textContent =
-    now.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' }).toUpperCase();
+  const ts = '[' + [now.getHours(), now.getMinutes(), now.getSeconds()].map(n => String(n).padStart(2, '0')).join(':') + ']';
+  const line = document.createElement('div');
+  line.className = 'line';
+  line.innerHTML = '<span class="ts">' + ts + '</span><span class="tag ' + (tag || '') + '">◆</span> ' + esc(text);
+  logEl.appendChild(line);
+  logCount++;
+  if (logCount > 40) { logEl.removeChild(logEl.firstChild); logCount--; }
+  logEl.scrollTop = logEl.scrollHeight;
 }
-updateClock();
-setInterval(updateClock, 1000);
-
-// ════════════════════════════════════════════════════════════════
-// 3. SYSTEM METRICS (left panel)
-// ════════════════════════════════════════════════════════════════
 const metricDefs = [
   { id: 'cpu', label: 'CPU', val: '0%', pct: 0, color: '' },
   { id: 'mem', label: 'MEM', val: '0%', pct: 0, color: '' },
@@ -557,240 +643,791 @@ const metricDefs = [
   { id: 'tmp', label: 'TEMP', val: '—', pct: 0, color: '' },
   { id: 'pwr', label: 'POWER', val: '—', pct: 0, color: '' },
 ];
-
-function renderMetrics() {
+function renderMetrics(){
   const el = document.getElementById('metricsList');
-  el.innerHTML = metricDefs.map(m => `
-    <div class="metric-row">
-      <span class="label">${m.label}</span>
-      <div class="bar-wrap"><div class="bar-fill ${m.color}" style="width:${m.pct}%"></div></div>
-      <span class="value" id="m-${m.id}">${m.val}</span>
-    </div>
-  `).join('');
+  el.innerHTML = metricDefs.map(m =>
+    '<div class="metric-row"><span class="label">' + m.label + '</span>' +
+    '<div class="bar-wrap"><div class="bar-fill ' + m.color + '" style="width:' + m.pct + '%"></div></div>' +
+    '<span class="value" id="m-' + m.id + '">' + m.val + '</span></div>').join('');
 }
 renderMetrics();
-
-function setMetric(id, val, pct, color = '') {
-  const def = metricDefs.find(m => m.id === id);
-  if (!def) return;
-  def.val = val; def.pct = Math.min(100, Math.max(0, pct)); def.color = color;
-  const vEl = document.getElementById('m-' + id);
-  if (vEl) vEl.textContent = val;
-  // Find the bar-fill in the row
+function setMetric(id, val, pct, color){
+  const def = metricDefs.find(m => m.id === id); if (!def) return;
+  def.val = val; def.pct = Math.min(100, Math.max(0, pct)); def.color = color || '';
+  const vEl = document.getElementById('m-' + id); if (vEl) vEl.textContent = val;
   const rows = document.getElementById('metricsList').children;
   for (let i = 0; i < rows.length; i++) {
-    const def2 = metricDefs[i];
-    if (def2 && def2.id === id) {
+    if (metricDefs[i] && metricDefs[i].id === id) {
       const fill = rows[i].querySelector('.bar-fill');
-      if (fill) { fill.style.width = def2.pct + '%'; fill.className = 'bar-fill ' + color; }
+      if (fill) { fill.style.width = def.pct + '%'; fill.className = 'bar-fill ' + def.color; }
       break;
     }
   }
 }
+setInterval(() => { if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'get_system' })); }, 5000);
 
-// ════════════════════════════════════════════════════════════════
-// 4. WAVEFORM
-// ════════════════════════════════════════════════════════════════
+/* ── waveform (simulated on home; real meter in voice tab) ─────────────── */
 const wfCanvas = document.getElementById('waveform');
 const wfCtx = wfCanvas.getContext('2d');
-let wfW, wfH;
-
-function resizeWF() {
-  const rect = wfCanvas.parentElement.getBoundingClientRect();
-  wfW = wfCanvas.width = rect.width;
-  wfH = wfCanvas.height = rect.height;
-}
-resizeWF();
-window.addEventListener('resize', resizeWF);
-
-const wfBars = 48;
-const wfHeights = new Float32Array(wfBars);
-
-function drawWaveform() {
+let wfW = 200, wfH = 30;
+function resizeWF(){ const r = wfCanvas.parentElement.getBoundingClientRect(); wfW = wfCanvas.width = r.width; wfH = wfCanvas.height = r.height; }
+resizeWF(); window.addEventListener('resize', resizeWF);
+const wfBars = 40, wfHeights = new Float32Array(wfBars);
+function drawWaveform(){
   wfCtx.clearRect(0, 0, wfW, wfH);
-
-  // Smooth toward random targets (simulates mic input)
-  for (let i = 0; i < wfBars; i++) {
-    const target = Math.random() * 0.3 + 0.05;
-    wfHeights[i] += (target - wfHeights[i]) * 0.12;
-  }
-
-  const barW = wfW / wfBars;
-  const mid = wfH / 2;
-
+  if (!micLive) { for (let i = 0; i < wfBars; i++) { const t = Math.random() * 0.25 + 0.05; wfHeights[i] += (t - wfHeights[i]) * 0.1; } }
+  const barW = wfW / wfBars, mid = wfH / 2;
   for (let i = 0; i < wfBars; i++) {
     const h = wfHeights[i] * wfH * 0.8;
     const x = i * barW;
-    const alpha = 0.15 + 0.35 * (1 - i / wfBars);
-    wfCtx.fillStyle = `rgba(0,191,255,${alpha.toFixed(3)})`;
+    wfCtx.fillStyle = 'rgba(0,191,255,' + (0.15 + 0.35 * (1 - i / wfBars)).toFixed(3) + ')';
     wfCtx.fillRect(x + 0.5, mid - h / 2, barW - 1, h);
-    // Glow line
-    if (i % 3 === 0) {
-      wfCtx.fillStyle = `rgba(0,255,255,${(alpha * 0.3).toFixed(3)})`;
-      wfCtx.fillRect(x + 1, mid - h / 2, 1, h);
-    }
   }
   requestAnimationFrame(drawWaveform);
 }
 drawWaveform();
+function setVoiceLevel(level){ for (let i = 0; i < wfBars; i++) wfHeights[i] = Math.max(0.05, level * (0.6 + 0.4 * (i % 3) / 2)); }
 
-// ════════════════════════════════════════════════════════════════
-// 5. UPTIME COUNTER
-// ════════════════════════════════════════════════════════════════
+/* ── clock / uptime ─────────────────────────────────────────────────────── */
+function pad(n){ return String(n).padStart(2, '0'); }
+function updateClock(){
+  const now = new Date();
+  document.getElementById('clock-display').textContent = pad(now.getHours()) + ':' + pad(now.getMinutes()) + ':' + pad(now.getSeconds());
+  document.getElementById('date-display').textContent = now.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' }).toUpperCase();
+}
+updateClock(); setInterval(updateClock, 1000);
 let startTime = Date.now();
-function updateUptime() {
-  const elapsed = Math.floor((Date.now() - startTime) / 1000);
-  const h = Math.floor(elapsed / 3600);
-  const m = Math.floor((elapsed % 3600) / 60);
-  const s = elapsed % 60;
-  document.getElementById('uptimeVal').textContent =
-    pad(h) + ':' + pad(m) + ':' + pad(s);
+function updateUptime(){
+  const el = Math.floor((Date.now() - startTime) / 1000);
+  document.getElementById('uptimeVal').textContent = [Math.floor(el / 3600), Math.floor((el % 3600) / 60), el % 60].map(pad).join(':');
 }
 setInterval(updateUptime, 1000);
-updateUptime();
 
-// ════════════════════════════════════════════════════════════════
-// 6. LOGS
-// ════════════════════════════════════════════════════════════════
-const logEl = document.getElementById('logContainer');
-let logCount = 0;
-
-function addLog(text, tag = 'sys') {
-  const now = new Date();
-  const ts = '[' + pad(now.getHours()) + ':' + pad(now.getMinutes()) + ':' + pad(now.getSeconds()) + ']';
-  const line = document.createElement('div');
-  line.className = 'line';
-  line.innerHTML = `<span class="ts">${ts}</span><span class="tag ${tag}">◆</span> ${text}`;
-  logEl.appendChild(line);
-  logCount++;
-  if (logCount > 40) {
-    logEl.removeChild(logEl.firstChild);
-    logCount--;
-  }
-  logEl.scrollTop = logEl.scrollHeight;
-}
-
-// ════════════════════════════════════════════════════════════════
-// 7. COMMAND INPUT (toggle with backtick / ctrl+k)
-// ════════════════════════════════════════════════════════════════
+/* ── command overlay ────────────────────────────────────────────────────── */
 const cmdOverlay = document.getElementById('cmdOverlay');
 const cmdInput = document.getElementById('cmdInput');
-
-document.addEventListener('keydown', (e) => {
+document.addEventListener('keydown', e => {
   if (e.key === '`' || (e.ctrlKey && e.key === 'k')) {
     e.preventDefault();
     cmdOverlay.classList.toggle('show');
     if (cmdOverlay.classList.contains('show')) cmdInput.focus();
   }
 });
-
-cmdInput.addEventListener('keydown', (e) => {
-  if (e.key === 'Enter') {
-    const val = cmdInput.value.trim();
-    if (val) {
-      addLog(val, 'ok');
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'command', text: val }));
-      }
-      cmdInput.value = '';
-    }
-    cmdOverlay.classList.remove('show');
-  }
+cmdInput.addEventListener('keydown', e => {
+  if (e.key === 'Enter') { const v = cmdInput.value.trim(); if (v) sendText(v); cmdInput.value = ''; cmdOverlay.classList.remove('show'); }
   if (e.key === 'Escape') cmdOverlay.classList.remove('show');
 });
+document.getElementById('chatInput').addEventListener('keydown', e => { if (e.key === 'Enter') sendChat(); });
 
-// ════════════════════════════════════════════════════════════════
-// 8. WEBSOCKET BRIDGE (compatible with existing server)
-// ════════════════════════════════════════════════════════════════
-const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-const token = sessionStorage.getItem('jarvis_token') || '';
-const wsUrl = proto + '//' + location.host + '/ws?token=' + encodeURIComponent(token);
-let ws = null;
-
-function connectWS() {
-  if (!token) { document.getElementById('session-id').textContent = 'NO TOKEN'; return; }
-  ws = new WebSocket(wsUrl);
-  ws.onopen = () => {
-    addLog('WebSocket connected', 'ok');
-    document.getElementById('session-id').textContent = 'SID: ' + token.slice(0, 8);
-  };
-  ws.onclose = () => {
-    addLog('WebSocket disconnected', 'err');
-    setTimeout(connectWS, 3000);
-  };
-  ws.onmessage = (ev) => {
-    try {
-      const msg = JSON.parse(ev.data);
-      handleMessage(msg);
-    } catch (e) { /* ignore */ }
-  };
-}
-
-function handleMessage(msg) {
-  switch (msg.type) {
-    case 'system_metrics':
-      if (msg.cpu !== undefined) setMetric('cpu', Math.round(msg.cpu) + '%', msg.cpu, msg.cpu > 80 ? 'crit' : msg.cpu > 55 ? 'warn' : '');
-      if (msg.ram !== undefined) setMetric('mem', Math.round(msg.ram) + '%', msg.ram, msg.ram > 80 ? 'crit' : msg.ram > 55 ? 'warn' : '');
-      if (msg.gpu !== undefined) setMetric('gpu', Math.round(msg.gpu) + '%', msg.gpu);
-      if (msg.latency !== undefined) setMetric('lat', (msg.latency * 1000).toFixed(0) + 'ms', Math.min(100, msg.latency * 200));
-      if (msg.temp !== undefined) setMetric('tmp', Math.round(msg.temp) + '°C', Math.min(100, msg.temp / 1.2));
-      break;
-    case 'log':
-      if (msg.speaker === 'jarvis') addLog(msg.text.slice(0, 60), 'ok');
-      break;
-    case 'sys':
-      addLog(msg.text, 'sys');
-      break;
-    case 'status':
-      document.getElementById('status-badge').textContent = (msg.state || '').toLowerCase();
-      break;
+/* ── voice (browser mic → Gemini Live, Gemini → speakers) ───────────────── */
+const VOICE_WORKLET = `
+class Downsampler extends AudioWorkletProcessor {
+  constructor(){ super(); this._buf = new Float32Array(0); }
+  process(inputs, outputs){
+    const input = inputs[0];
+    if (!input || !input[0] || !input[0].length) return true;
+    const data = input[0];
+    const ratio = sampleRate / 16000;
+    const nb = new Float32Array(this._buf.length + data.length);
+    nb.set(this._buf); nb.set(data, this._buf.length);
+    this._buf = nb;
+    const outLen = Math.floor(this._buf.length / ratio);
+    if (outLen < 1) return true;
+    const out = new Float32Array(outLen);
+    for (let i = 0; i < outLen; i++) out[i] = this._buf[Math.floor(i * ratio)];
+    this._buf = this._buf.subarray(Math.floor(outLen * ratio));
+    const pcm = new Int16Array(outLen);
+    for (let i = 0; i < outLen; i++){ const s = Math.max(-1, Math.min(1, out[i])); pcm[i] = s < 0 ? s * 0x8000 : s * 0x7FFF; }
+    this.port.postMessage(pcm.buffer, [pcm.buffer]);
+    return true;
   }
 }
+registerProcessor('downsampler', Downsampler);
+`;
+let micLive = false, micStream = null, micWs = null, micCtx = null, micNode = null;
+let pttMode = false;
+function pttDown(e){
+  if (document.getElementById('pttMode').checked && !micLive) toggleMic();
+}
+function pttUp(e){
+  if (document.getElementById('pttMode').checked && micLive) toggleMic();
+}
+document.getElementById('micRing').addEventListener('pointerdown', pttDown);
+window.addEventListener('pointerup', pttUp);
+window.addEventListener('keydown', e => { if (e.key === ' ' && document.getElementById('pttMode').checked && !e.repeat) pttDown(e); });
+window.addEventListener('keyup', e => { if (e.key === ' ') pttUp(e); });
 
-// Periodic system metrics poll
-setInterval(() => {
-  if (ws && ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify({ type: 'get_system' }));
+async function toggleMic(){
+  if (micLive) { stopMic(); return; }
+  try {
+    micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+    micCtx = new AudioContext();
+    await micCtx.audioWorklet.addModule(URL.createObjectURL(new Blob([VOICE_WORKLET], { type: 'application/javascript' })));
+    const src = micCtx.createMediaStreamSource(micStream);
+    micNode = new AudioWorkletNode(micCtx, 'downsampler');
+    micNode.port.onmessage = e => { if (micWs && micWs.readyState === WebSocket.OPEN) micWs.send(e.data); setVoiceLevel(0.5); };
+    const silent = micCtx.createGain(); silent.gain.value = 0;
+    src.connect(micNode); micNode.connect(silent); silent.connect(micCtx.destination);
+    micWs = new WebSocket(wsProto + '//' + location.host + '/ws/phone-audio?token=' + encodeURIComponent(token));
+    await new Promise((res, rej) => { micWs.onopen = res; micWs.onerror = rej; });
+    micLive = true;
+    document.getElementById('micRing').classList.add('live');
+    document.getElementById('micIc').textContent = '◉';
+    document.getElementById('voiceHint').textContent = 'Live — the assistant is hearing this microphone. Replies play below.';
+    initAudioOut();
+    connectAudioOut();
+    showToast('Microphone live');
+  } catch (err) {
+    document.getElementById('voiceHint').textContent = 'Mic error: ' + err.message + ' — run from localhost or HTTPS.';
   }
-}, 5000);
-
-// Connect
-if (token) {
-  setTimeout(connectWS, 500);
-} else {
-  document.getElementById('session-id').textContent = 'LOCAL MODE';
-  // Simulate metrics locally
-  setMetric('cpu', '12%', 12);
-  setMetric('mem', '34%', 34);
-  setMetric('gpu', 'N/A', 0);
-  setMetric('lat', '8ms', 4);
-  setMetric('tmp', '44°C', 37);
-  setMetric('pwr', '78W', 39);
-  addLog('local mode — no backend', 'sys');
+}
+function stopMic(){
+  micLive = false;
+  if (micNode) { try { micNode.port.postMessage(null); } catch (e) {} micNode.disconnect(); }
+  if (micCtx) micCtx.close().catch(() => {});
+  if (micStream) micStream.getTracks().forEach(t => t.stop());
+  if (micWs) { try { micWs.close(); } catch (e) {} }
+  micNode = micCtx = micStream = micWs = null;
+  document.getElementById('micRing').classList.remove('live');
+  document.getElementById('micIc').textContent = '◈';
+  document.getElementById('voiceHint').textContent = 'Microphone off. Tap the ring to talk to the assistant from the browser.';
 }
 
-// ════════════════════════════════════════════════════════════════
-// 9. TOAST
-// ════════════════════════════════════════════════════════════════
-function showToast(text, ms = 4000) {
+/* ── audio-out player (Gemini PCM 16k → speakers) ───────────────────────── */
+let outCtx = null, outGain = null, outWs = null, outQueue = [];
+let playUntil = 0;
+function initAudioOut(){
+  if (outCtx) return;
+  outCtx = new (window.AudioContext || window.webkitAudioContext)();
+  outGain = outCtx.createGain(); outGain.gain.value = 0.9; outGain.connect(outCtx.destination);
+}
+function connectAudioOut(){
+  if (outWs) return;
+  outWs = new WebSocket(wsProto + '//' + location.host + '/ws/phone-audio-out?token=' + encodeURIComponent(token));
+  outWs.binaryType = 'arraybuffer';
+  outWs.onmessage = ev => onAudioOut(ev.data);
+  outWs.onclose = () => { outWs = null; };
+}
+function onAudioOut(buf){
+  if (!outCtx) return;
+  if (outCtx.state === 'suspended') outCtx.resume();
+  outQueue.push(new Uint8Array(buf));
+  flushAudio();
+}
+function flushAudio(){
+  let total = 0; for (const c of outQueue) total += c.length;
+  const rawSamples = Math.floor(total / 2);
+  if (rawSamples < 1600) return;
+  const raw = new Float32Array(rawSamples);
+  let off = 0;
+  for (const chunk of outQueue) {
+    const u16 = new Uint16Array(chunk.buffer, chunk.byteOffset, chunk.byteLength / 2);
+    for (let i = 0; i < u16.length; i++) {
+      const x = u16[i]; raw[off++] = x >= 32768 ? (x - 65536) / 32768 : x / 32768;
+    }
+  }
+  outQueue = [];
+  const sr = outCtx.sampleRate;
+  let samples = raw, count = raw.length;
+  if (sr !== 16000) {
+    count = Math.round(raw.length * sr / 16000);
+    samples = new Float32Array(count);
+    const step = 16000 / sr;
+    for (let i = 0; i < count; i++) {
+      const pos = i * step, i0 = Math.floor(pos), i1 = Math.min(raw.length - 1, i0 + 1), f = pos - i0;
+      samples[i] = raw[i0] * (1 - f) + raw[i1] * f;
+    }
+  }
+  const buf = outCtx.createBuffer(1, count, sr);
+  buf.getChannelData(0).set(samples);
+  const src = outCtx.createBufferSource();
+  src.buffer = buf; src.connect(outGain);
+  const now = outCtx.currentTime;
+  if (playUntil < now + 0.05) playUntil = now + 0.05;
+  src.start(playUntil);
+  playUntil += buf.duration;
+  src.onended = () => src.disconnect();
+}
+
+/* ── interrupt ──────────────────────────────────────────────────────────── */
+function interrupt(){
+  sendWS({ type: 'interrupt' });
+  playUntil = 0;
+  outQueue = [];
+  showToast('Interrupted');
+}
+
+/* ── mute ───────────────────────────────────────────────────────────────── */
+function toggleMute(){
+  sendWS({ type: 'set_mute', muted: null });
+  muted = !muted;
+  document.getElementById('muteBtn').textContent = muted ? 'unmute' : 'mute';
+  showToast(muted ? 'Muted' : 'Unmuted');
+}
+
+/* ── vision ─────────────────────────────────────────────────────────────── */
+async function grabScreenshot(angle){
+  showToast('Capturing…');
+  try {
+    const d = await api('/api/screenshot?angle=' + angle);
+    if (!d.ok) { showToast('Capture failed: ' + (d.error || ''), 5000); return; }
+    const el = document.getElementById('screenPreview');
+    el.innerHTML = '<img src="' + d.image + '" alt="screenshot">';
+  } catch (e) { showToast('Capture error', 4000); }
+}
+let camStream = null, camCtx = null;
+async function toggleWebcam(){
+  const preview = document.getElementById('camPreview');
+  if (camStream) {
+    camStream.getTracks().forEach(t => t.stop());
+    camStream = null;
+    preview.innerHTML = '<span class="ph">camera preview appears here</span>';
+    document.getElementById('camBtn').textContent = 'Start camera';
+    return;
+  }
+  try {
+    camStream = await navigator.mediaDevices.getUserMedia({ video: true });
+    const video = document.createElement('video');
+    video.autoplay = true; video.muted = true; video.playsInline = true;
+    video.srcObject = camStream;
+    preview.innerHTML = '';
+    preview.appendChild(video);
+    video.play();
+    document.getElementById('camBtn').textContent = 'Stop camera';
+  } catch (e) { showToast('Camera error: ' + e.message, 5000); }
+}
+function snapFrame(){
+  const video = document.querySelector('#camPreview video');
+  if (!video) { showToast('Start the camera first'); return; }
+  const canvas = document.createElement('canvas');
+  canvas.width = video.videoWidth || 640; canvas.height = video.videoHeight || 480;
+  canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
+  const dataUrl = canvas.toDataURL('image/jpeg', 0.82);
+  const b64 = dataUrl.split(',')[1];
+  const q = prompt('Question for the assistant about this frame:', 'What do you see in this image?');
+  if (q === null) return;
+  sendWS({ type: 'vision', image: b64, mime: 'image/jpeg', question: q });
+  showToast('Frame sent to Gemini');
+}
+
+/* ── memory ─────────────────────────────────────────────────────────────── */
+function renderCatChips(entries){
+  const box = document.getElementById('catChips');
+  box.innerHTML = '<button class="cat-chip ' + (currentMemCat === 'all' ? 'active' : '') + '" onclick="setMemCat(\'all\')">all</button>' +
+    MEM_CATS.map(c => '<button class="cat-chip ' + (currentMemCat === c ? 'active' : '') + '" onclick="setMemCat(\'' + c + '\')">' + c + '</button>').join('');
+}
+function setMemCat(c){ currentMemCat = c; loadMemory(); }
+function loadMemory(){
+  renderCatChips([]);
+  sendWS({ type: 'get_memory' });
+}
+function renderMemory(entries){
+  if (!entries) return;
+  const list = document.getElementById('memList');
+  const filtered = currentMemCat === 'all' ? entries : entries.filter(e => e.category === currentMemCat);
+  if (!filtered.length) { list.innerHTML = '<div class="sys-line" style="text-align:center;margin-top:20px">no memory entries</div>'; return; }
+  list.innerHTML = filtered.map((e, i) =>
+    '<div class="mem-entry"><div style="min-width:0"><div class="k">[' + esc(e.category) + '] ' + esc(e.key) + '</div>' +
+    '<div class="v">' + esc(e.value) + '</div></div>' +
+    '<button class="del" onclick="deleteMemory(\'' + esc(e.category) + '\',\'' + esc(e.key).replace(/'/g, "\\'") + '\')">delete</button></div>'
+  ).join('');
+}
+function deleteMemory(cat, key){
+  api('/api/memory/delete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ category: cat, key }) }).then(d => {
+    showToast(d.message || 'Deleted'); loadMemory();
+  });
+}
+function addMemory(){
+  const key = document.getElementById('memKey').value.trim();
+  const val = document.getElementById('memVal').value.trim();
+  const cat = document.getElementById('memCat').value;
+  if (!key || !val) { showToast('Key and value required'); return; }
+  api('/api/memory', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ category: cat, key, value: val }) }).then(d => {
+    showToast(d.message || 'Saved'); document.getElementById('memKey').value = ''; document.getElementById('memVal').value = ''; loadMemory();
+  });
+}
+const memCatSel = document.getElementById('memCat');
+MEM_CATS.forEach(c => { const o = document.createElement('option'); o.value = c; o.textContent = c; memCatSel.appendChild(o); });
+
+/* ── files ──────────────────────────────────────────────────────────────── */
+const dropzone = document.getElementById('dropzone');
+const fileInput = document.getElementById('fileInput');
+dropzone.addEventListener('click', () => fileInput.click());
+dropzone.addEventListener('dragover', e => { e.preventDefault(); dropzone.classList.add('hover'); });
+dropzone.addEventListener('dragleave', () => dropzone.classList.remove('hover'));
+dropzone.addEventListener('drop', e => { e.preventDefault(); dropzone.classList.remove('hover'); [...e.dataTransfer.files].forEach(uploadFile); });
+fileInput.addEventListener('change', () => { [...fileInput.files].forEach(uploadFile); fileInput.value = ''; });
+
+function uploadFile(file){
+  const xhr = new XMLHttpRequest();
+  const form = new FormData(); form.append('file', file);
+  xhr.open('POST', '/api/upload');
+  xhr.setRequestHeader('Authorization', AUTH.Authorization);
+  xhr.upload.onprogress = e => {
+    if (e.lengthComputable) document.getElementById('uploadFill').style.width = (e.loaded / e.total * 100) + '%';
+  };
+  xhr.onload = () => { document.getElementById('uploadFill').style.width = '0%'; showToast('Uploaded ' + file.name); loadFiles(); };
+  xhr.onerror = () => { showToast('Upload failed', 4000); };
+  xhr.send(form);
+}
+function loadFiles(){
+  api('/api/files').then(d => {
+    const list = document.getElementById('fileList');
+    const files = d.files || [];
+    if (!files.length) { list.innerHTML = '<div class="sys-line" style="text-align:center;margin-top:20px">no files uploaded yet</div>'; return; }
+    list.innerHTML = files.map(f =>
+      '<div class="file-row"><div style="display:flex;min-width:0;align-items:center"><span class="fname">' + esc(f.name) + '</span>' +
+      '<span class="fsize">' + fmtSize(f.size) + '</span></div>' +
+      '<div class="fbtns"><a class="dl" href="/uploads/' + encodeURIComponent(f.name) + '?token=' + encodeURIComponent(token) + '">download</a>' +
+      '<button class="rm" onclick="deleteFile(\'' + esc(f.name).replace(/'/g, "\\'") + '\')">delete</button></div></div>'
+    ).join('');
+  });
+}
+function deleteFile(name){
+  api('/api/files/delete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name }) }).then(() => loadFiles());
+}
+function fmtSize(n){
+  if (n < 1024) return n + ' B';
+  if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
+  return (n / 1048576).toFixed(1) + ' MB';
+}
+
+/* ── settings ───────────────────────────────────────────────────────────── */
+let liveConfig = {};
+function loadConfig(){
+  api('/api/config').then(d => {
+    if (!d.ok) return;
+    liveConfig = d.config;
+    document.getElementById('asstSub').textContent = d.config.assistant_name || '—';
+    document.getElementById('cfgAsst').value = d.config.assistant_name || '';
+    document.getElementById('cfgColor').value = d.config.ui_color || '#00bfff';
+    const langSel = document.getElementById('cfgLang');
+    if (d.config.language && [...langSel.options].some(o => o.value === d.config.language)) langSel.value = d.config.language;
+    muted = !!d.config.mute;
+    document.getElementById('muteBtn').textContent = muted ? 'unmute' : 'mute';
+    document.getElementById('ambientBtn').textContent = ambientOn ? 'on' : 'off';
+    document.getElementById('rtlBtn').textContent = document.documentElement.dir === 'rtl' ? 'on' : 'off';
+  });
+  sendWS({ type: 'get_threads' });
+  sendWS({ type: 'get_news_status' });
+}
+function saveConfig(){
+  const cfg = {};
+  const asst = document.getElementById('cfgAsst').value.trim();
+  const color = document.getElementById('cfgColor').value.trim();
+  const lang = document.getElementById('cfgLang').value;
+  if (asst) cfg.assistant_name = asst;
+  if (color) cfg.ui_color = color;
+  if (lang) cfg.language = lang;
+  api('/api/set-config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(cfg) }).then(d => {
+    showToast(d.ok ? 'Saved' : 'Error: ' + (d.error || ''), 4000);
+  });
+}
+function setPassword(){
+  const pw = document.getElementById('pwInput').value;
+  if (pw.length < 4) { showToast('Min 4 characters'); return; }
+  api('/api/set-password', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password: pw }) }).then(d => {
+    showToast(d.ok ? 'Password set' : 'Failed', 4000);
+    document.getElementById('pwInput').value = '';
+  });
+}
+function revokeDevices(){
+  api('/api/revoke-devices', { method: 'POST' }).then(d => showToast('Revoked ' + (d.revoked || 0) + ' devices'));
+}
+function renderThreads(threads){
+  if (!threads) return;
+  document.getElementById('threadList').innerHTML = Object.entries(threads).map(([k, v]) =>
+    '<div class="thread-row"><span>' + esc(k) + '</span><span class="' + (v ? 'ok' : 'down') + '">' + (v ? 'alive' : 'down') + '</span></div>').join('') || '<div class="sys-line">no thread data</div>';
+}
+function renderNews(msg){
+  if (!msg) return;
+  const keys = ['status', 'last_run', 'next_run', 'topic', 'mode', 'results'];
+  document.getElementById('newsList').innerHTML = keys.filter(k => msg[k] !== undefined && msg[k] !== null && msg[k] !== '')
+    .map(k => '<div class="news-row"><b>' + esc(k) + ':</b> ' + esc(msg[k]) + '</div>').join('') || '<div class="sys-line">no news data</div>';
+}
+function toggleAmbient(){
+  ambientOn = !ambientOn;
+  localStorage.setItem('jarvis_ambient', ambientOn ? '1' : '0');
+  document.getElementById('ambientBtn').textContent = ambientOn ? 'on' : 'off';
+  showToast('Ambient flights ' + (ambientOn ? 'on' : 'off'));
+}
+function toggleRTL(){
+  const rtl = document.documentElement.dir !== 'rtl';
+  document.documentElement.dir = rtl ? 'rtl' : 'ltr';
+  localStorage.setItem('jarvis_rtl', rtl ? '1' : '0');
+  document.getElementById('rtlBtn').textContent = rtl ? 'on' : 'off';
+}
+if (localStorage.getItem('jarvis_rtl') === '1') { document.documentElement.dir = 'rtl'; document.getElementById('rtlBtn').textContent = 'on'; }
+
+/* ── notifications ──────────────────────────────────────────────────────── */
+function askNotifyPerm(){ if ('Notification' in window) Notification.requestPermission().then(p => showToast(p === 'granted' ? 'Notifications on' : 'Blocked')); }
+function notify(text){
+  if (!('Notification' in window) || Notification.permission !== 'granted') return;
+  try { new Notification(__ASSISTANT_NAME_JS__, { body: text.slice(0, 160), tag: 'jarvis' }); } catch (e) {}
+}
+
+/* ── ambient idle → flights ─────────────────────────────────────────────── */
+let ambientTimer = null;
+function scheduleAmbient(){
+  cancelAmbient();
+  ambientTimer = setTimeout(() => { switchTab('flights'); }, 30000);
+}
+function cancelAmbient(){ if (ambientTimer) { clearTimeout(ambientTimer); ambientTimer = null; } }
+['pointerdown', 'keydown', 'mousemove'].forEach(ev => window.addEventListener(ev, () => {
+  if (document.getElementById('tab-home').classList.contains('active')) cancelAmbient();
+}));
+
+/* ── toast ──────────────────────────────────────────────────────────────── */
+function showToast(text, ms){
   const el = document.getElementById('toast');
   el.textContent = text;
   el.classList.add('show');
   clearTimeout(showToast._t);
-  showToast._t = setTimeout(() => el.classList.remove('show'), ms);
+  showToast._t = setTimeout(() => el.classList.remove('show'), ms || 4000);
 }
 
-// ════════════════════════════════════════════════════════════════
-// 10. RESIZE HANDLER for bg particles
-// ════════════════════════════════════════════════════════════════
-window.addEventListener('resize', () => {
-  for (const p of bgParticles) {
-    p.x = Math.random() * W;
-    p.y = Math.random() * H;
-  }
-});
+/* ═══════════════════════════════════════════════════════════════════════
+   REACTOR — full canvas engine (home)
+   ═══════════════════════════════════════════════════════════════════════ */
+const canvas = document.getElementById('reactor');
+const ctx = canvas.getContext('2d');
+let W, H, cx, cy, R;
+function resize(){ W = canvas.width = window.innerWidth; H = canvas.height = window.innerHeight; cx = W / 2; cy = H / 2; R = Math.min(W, H) * 0.28; if (R > 250) R = 250; }
+window.addEventListener('resize', resize); resize();
 
-console.log('J.A.R.V.I.S Command Deck v3.0 — holographic interface active');
+const PARTICLE_COUNT = 900, particles = [], ringData = [];
+function initParticles(){
+  particles.length = 0;
+  for (let i = 0; i < PARTICLE_COUNT; i++) {
+    particles.push({
+      theta: Math.random() * Math.PI * 2,
+      phi: Math.acos(2 * Math.random() - 1),
+      baseR: 0.3 + Math.random() * 0.7,
+      speed: 0.0003 + Math.random() * 0.0004,
+      phase: Math.random() * Math.PI * 2,
+      size: 0.6 + Math.random() * 1.8,
+      axisAngle: Math.random() * Math.PI * 2,
+      axisTilt: Math.random() * 0.5 + 0.25,
+      dir: Math.random() > 0.5 ? 1 : -1
+    });
+  }
+}
+initParticles();
+function initRings(){
+  ringData.length = 0;
+  const configs = [
+    { r: 0.45, w: 1.0, dash: [], speed: -0.002, alpha: 0.25, label: 'ring1' },
+    { r: 0.55, w: 0.6, dash: [3, 8], speed: 0.003, alpha: 0.18, label: 'ring2' },
+    { r: 0.63, w: 0.6, dash: [1, 5], speed: -0.004, alpha: 0.15, label: 'ring3' },
+    { r: 0.72, w: 1.2, dash: [], speed: 0.0015, alpha: 0.12, label: 'ring4' },
+    { r: 0.78, w: 0.5, dash: [2, 12], speed: -0.001, alpha: 0.10, label: 'ring5' },
+    { r: 0.85, w: 1.0, dash: [], speed: 0.0025, alpha: 0.08, label: 'ring6' },
+    { r: 0.92, w: 0.4, dash: [1, 6], speed: -0.003, alpha: 0.06, label: 'ring7' }
+  ];
+  for (const cfg of configs) {
+    const ticks = [];
+    const tickCount = Math.floor(30 + cfg.r * 40);
+    for (let i = 0; i < tickCount; i++) ticks.push({ angle: (i / tickCount) * Math.PI * 2, size: 0.5 + Math.random(), alpha: 0.1 + Math.random() * 0.3 });
+    ringData.push({ ...cfg, ticks, angle: 0 });
+  }
+}
+initRings();
+const scanner = { angle: 0, speed: 0.004, markers: [], trail: [] };
+function initScanner(){
+  scanner.markers.length = 0;
+  for (let i = 0; i < 140; i++) scanner.markers.push({ angle: (i / 140) * Math.PI * 2, alpha: 0.05 + Math.random() * 0.08, size: 0.3 + Math.random() * 0.6 });
+}
+initScanner();
+const pulses = [], bgParticles = [];
+let pulseTimer = 0, frame = 0;
+function initBGParticles(){
+  bgParticles.length = 0;
+  for (let i = 0; i < 40; i++) bgParticles.push({ x: Math.random() * W, y: Math.random() * H, vx: (Math.random() - 0.5) * 0.15, vy: -0.05 - Math.random() * 0.1, size: 0.5 + Math.random() * 1.5, alpha: 0.02 + Math.random() * 0.06, phase: Math.random() * Math.PI * 2 });
+}
+initBGParticles();
+function drawReactor(){
+  frame++;
+  const r = R;
+  if (r < 10) { requestAnimationFrame(drawReactor); return; }
+  ctx.clearRect(0, 0, W, H);
+  const gridOffset = (frame * 0.08) % 40;
+  ctx.save(); ctx.globalAlpha = 0.025; ctx.strokeStyle = '#00bfff'; ctx.lineWidth = 0.5;
+  for (let x = gridOffset; x < W; x += 40) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke(); }
+  for (let y = gridOffset; y < H; y += 40) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); }
+  ctx.restore();
+  for (const p of bgParticles) {
+    p.x += p.vx; p.y += p.vy;
+    if (p.y < -10) { p.y = H + 10; p.x = Math.random() * W; }
+    if (p.x < -10) p.x = W + 10; if (p.x > W + 10) p.x = -10;
+    const tw = Math.sin(frame * 0.02 + p.phase) * 0.5 + 0.5;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(0,191,255,' + (p.alpha * (0.5 + tw * 0.5)).toFixed(3) + ')'; ctx.fill();
+  }
+  pulseTimer += 0.016;
+  if (pulseTimer > 4.8) { pulseTimer = 0; pulses.push({ radius: 0, alpha: 0.5 }); }
+  for (let i = pulses.length - 1; i >= 0; i--) {
+    const pw = pulses[i];
+    pw.radius += 2.2; pw.alpha *= 0.985;
+    if (pw.alpha < 0.005 || pw.radius > r * 1.8) { pulses.splice(i, 1); continue; }
+    ctx.beginPath(); ctx.arc(cx, cy, pw.radius, 0, Math.PI * 2);
+    ctx.strokeStyle = 'rgba(0,191,255,' + pw.alpha.toFixed(3) + ')'; ctx.lineWidth = 1.5; ctx.stroke();
+  }
+  ctx.save(); ctx.translate(cx, cy);
+  const bp = Math.sin(frame * 0.008) * 0.5 + 0.5;
+  const breath = bp < 0.5 ? 2 * bp * bp : 1 - Math.pow(-2 * bp + 2, 2) / 2;
+  const breatheScale = 0.88 + breath * 0.12;
+  const rotY = frame * 0.0012, rotX = frame * 0.0006;
+  const corePulse = Math.sin(frame * 0.03) * 0.5 + 0.5;
+  const coreR = r * 0.10 * breatheScale;
+  const coreGlow = 0.7 + corePulse * 0.3;
+  let grad = ctx.createRadialGradient(0, 0, 0, 0, 0, coreR * 3);
+  grad.addColorStop(0, 'rgba(0,191,255,' + (0.15 * coreGlow).toFixed(3) + ')');
+  grad.addColorStop(0.4, 'rgba(0,255,255,' + (0.06 * coreGlow).toFixed(3) + ')');
+  grad.addColorStop(1, 'rgba(0,191,255,0)');
+  ctx.beginPath(); ctx.arc(0, 0, coreR * 3, 0, Math.PI * 2); ctx.fillStyle = grad; ctx.fill();
+  const coreGrad = ctx.createRadialGradient(0, 0, 0, 0, 0, coreR);
+  coreGrad.addColorStop(0, 'rgba(255,255,255,' + (0.9 * coreGlow).toFixed(3) + ')');
+  coreGrad.addColorStop(0.3, 'rgba(0,255,255,' + (0.6 * coreGlow).toFixed(3) + ')');
+  coreGrad.addColorStop(0.7, 'rgba(0,191,255,' + (0.4 * coreGlow).toFixed(3) + ')');
+  coreGrad.addColorStop(1, 'rgba(0,100,200,' + (0.15 * coreGlow).toFixed(3) + ')');
+  ctx.beginPath(); ctx.arc(0, 0, coreR, 0, Math.PI * 2); ctx.fillStyle = coreGrad; ctx.fill();
+  ctx.shadowColor = '#00bfff'; ctx.shadowBlur = 40 * coreGlow;
+  ctx.beginPath(); ctx.arc(0, 0, coreR * 0.6, 0, Math.PI * 2); ctx.fillStyle = 'rgba(255,255,255,' + (0.3 * coreGlow).toFixed(3) + ')'; ctx.fill();
+  ctx.shadowBlur = 0;
+  const sphereR = r * 0.55 * breatheScale;
+  const cosY = Math.cos(rotY), sinY = Math.sin(rotY), cosX = Math.cos(rotX), sinX = Math.sin(rotX);
+  for (const p of particles) {
+    const rad = p.baseR * sphereR;
+    const theta = p.theta + frame * p.speed * p.dir + Math.sin(frame * 0.005 + p.phase) * 0.02;
+    const phi = p.phi + Math.cos(frame * 0.004 + p.phase) * 0.01;
+    let x = rad * Math.sin(phi) * Math.cos(theta);
+    let y = rad * Math.cos(phi);
+    let z = rad * Math.sin(phi) * Math.sin(theta);
+    let x1 = x * cosY - z * sinY; let z1 = x * sinY + z * cosY; x = x1; z = z1;
+    let y1 = y * cosX - z * sinX; z = y * sinX + z * cosX; y = y1;
+    const perspective = 600;
+    const scale = perspective / (perspective + z);
+    const px = x * scale, py = y * scale;
+    const depthAlpha = (z + sphereR) / (sphereR * 2);
+    const distFromCenter = Math.sqrt(x * x + y * y + z * z) / sphereR;
+    const innerGlow = 1.0 - Math.min(1, distFromCenter);
+    const alpha = (0.08 + 0.25 * (1 - depthAlpha) + 0.15 * innerGlow) * (0.8 + breath * 0.2);
+    const sz = p.size * scale * (0.4 + innerGlow * 0.6);
+    ctx.beginPath(); ctx.arc(px, py, sz, 0, Math.PI * 2);
+    const bright = 0.3 + 0.7 * (1 - depthAlpha);
+    ctx.fillStyle = 'rgba(0,' + Math.floor(200 * bright) + ',255,' + alpha.toFixed(3) + ')'; ctx.fill();
+  }
+  for (const ring of ringData) {
+    ring.angle += ring.speed;
+    const ringRadius = ring.r * r * breatheScale;
+    const a = ring.alpha * (0.6 + 0.4 * (1 - breatheScale));
+    ctx.save(); ctx.globalAlpha = a; ctx.strokeStyle = '#00bfff'; ctx.lineWidth = ring.w;
+    ctx.setLineDash(ring.dash); ctx.beginPath(); ctx.arc(0, 0, ringRadius, 0, Math.PI * 2); ctx.stroke(); ctx.setLineDash([]); ctx.restore();
+    for (const tick of ring.ticks) {
+      const ta = tick.angle + ring.angle;
+      ctx.beginPath(); ctx.arc(ringRadius * Math.cos(ta), ringRadius * Math.sin(ta), tick.size, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(150,230,255,' + (tick.alpha * a).toFixed(3) + ')'; ctx.fill();
+    }
+    if (ring.label === 'ring1' || ring.label === 'ring4') {
+      const da = ring.angle * 2.3;
+      ctx.beginPath(); ctx.arc(ringRadius * Math.cos(da), ringRadius * Math.sin(da), 2.5, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(255,255,255,' + (a * 0.8).toFixed(3) + ')';
+      ctx.shadowColor = '#00bfff'; ctx.shadowBlur = 8; ctx.fill(); ctx.shadowBlur = 0;
+    }
+  }
+  scanner.angle += scanner.speed;
+  const scanR = r * 0.95 * breatheScale;
+  for (const m of scanner.markers) {
+    const ma = m.angle + scanner.angle * 0.2;
+    const mAlpha = m.alpha * (0.5 + 0.5 * Math.sin(frame * 0.01 + ma));
+    ctx.beginPath(); ctx.arc(scanR * Math.cos(ma), scanR * Math.sin(ma), m.size, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(180,230,255,' + mAlpha.toFixed(3) + ')'; ctx.fill();
+  }
+  const scanAngle = scanner.angle * 3;
+  ctx.save(); ctx.shadowColor = '#00ffff'; ctx.shadowBlur = 20;
+  ctx.beginPath(); ctx.moveTo(0, 0); ctx.arc(0, 0, scanR, scanAngle - 0.03, scanAngle + 0.03); ctx.closePath();
+  const scanGrad = ctx.createRadialGradient(0, 0, 0, 0, 0, scanR);
+  scanGrad.addColorStop(0, 'rgba(0,255,255,0.08)'); scanGrad.addColorStop(0.8, 'rgba(0,255,255,0.02)'); scanGrad.addColorStop(1, 'rgba(0,255,255,0)');
+  ctx.fillStyle = scanGrad; ctx.fill(); ctx.shadowBlur = 0; ctx.restore();
+  const sdx = scanR * Math.cos(scanAngle), sdy = scanR * Math.sin(scanAngle);
+  ctx.beginPath(); ctx.arc(sdx, sdy, 3, 0, Math.PI * 2);
+  ctx.fillStyle = 'rgba(0,255,255,' + (0.4 + 0.3 * Math.sin(frame * 0.05)).toFixed(3) + ')';
+  ctx.shadowColor = '#00ffff'; ctx.shadowBlur = 25; ctx.fill(); ctx.shadowBlur = 0;
+  ctx.restore();
+  requestAnimationFrame(drawReactor);
+}
+drawReactor();
+
+/* ═══════════════════════════════════════════════════════════════════════
+   FLIGHTS GLOBE — globe.gl + OpenSky free data
+   ═══════════════════════════════════════════════════════════════════════ */
+let globe = null, globeCountries = null, globeReady = false;
+let lastAircraft = [], arcsOn = true, arcCache = {}, arcResolving = new Set();
+
+function loadScript(src){
+  return new Promise((res, rej) => {
+    const s = document.createElement('script');
+    s.src = src; s.onload = res; s.onerror = rej; document.head.appendChild(s);
+  });
+}
+async function initFlights(){
+  if (globeReady) { pollFlights(); return; }
+  try {
+    await loadScript('/static/vendor/three.min.js');
+    await loadScript('/static/vendor/globe.gl.min.js');
+  } catch (e) {
+    // fall back to CDN
+    await loadScript('https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js');
+    await loadScript('https://unpkg.com/globe.gl@2.32.4/dist/globe.gl.min.js');
+  }
+  try {
+    const countries = await (await fetch('/static/vendor/countries.geo.json')).json();
+    globeCountries = countries;
+  } catch (e) {
+    try {
+      globeCountries = await (await fetch('https://unpkg.com/globe.gl@2.32.4/example/datasets/ne_110m_admin_0_countries.geojson')).json();
+    } catch (e2) { globeCountries = null; }
+  }
+  if (typeof Globe === 'undefined') { document.getElementById('flightsLoading').textContent = 'Globe library unavailable (offline).'; return; }
+  const el = document.getElementById('globeEl');
+  globe = Globe()(el)
+    .backgroundColor('rgba(2,6,23,0)')
+    .showAtmosphere(true)
+    .atmosphereColor('#00bfff')
+    .atmosphereAltitude(0.18)
+    .globeImageUrl('//unpkg.com/three-globe/example/img/earth-night.jpg')
+    .bumpImageUrl('//unpkg.com/three-globe/example/img/earth-topology.png')
+    .polygonsData(globeCountries ? globeCountries.features : [])
+    .polygonCapColor(() => 'rgba(0,70,120,0.40)')
+    .polygonSideColor(() => 'rgba(0,60,110,0.15)')
+    .polygonAltitude(0.012)
+    .pointsData([])
+    .pointLat(d => d.lat).pointLng(d => d.lon)
+    .pointColor(d => d.selected ? '#ffcc44' : '#00ffc8')
+    .pointAltitude(0.02)
+    .pointRadius(0.35)
+    .arcsData([])
+    .arcStartLat(d => d.dep.lat).arcStartLng(d => d.dep.lon)
+    .arcEndLat(d => d.arr.lat).arcEndLng(d => d.arr.lon)
+    .arcDashLength(0.35).arcDashGap(0.06).arcDashAnimateTime(4200)
+    .arcColor(d => d.colors || ['rgba(0,191,255,0.6)', 'rgba(0,255,255,0.8)'])
+    .arcStroke(0.5)
+    .labelsData([])
+    .labelLat(d => d.lat).labelLng(d => d.lon)
+    .labelText(d => d.callsign).labelSize(0.6).labelColor(() => 'rgba(180,230,255,0.85)')
+    .onPointClick(d => showFlight(d))
+    .pointsTransitionDuration(3500);
+  globe.controls().autoRotate = true;
+  globe.controls().autoRotateSpeed = 0.35;
+  globeReady = true;
+  document.getElementById('flightsLoading').style.display = 'none';
+  setInterval(pollFlights, 20000);
+  setInterval(resolveArcs, 45000);
+  pollFlights(true);
+  (function animate(){ globe.controls().update(); requestAnimationFrame(animate); })();
+}
+function resetGlobeView(){
+  if (!globe) return;
+  globe.pointOfView({ lat: 26, lng: 30, altitude: 2.3 }, 900);
+}
+function toggleArcs(){
+  arcsOn = !arcsOn;
+  document.getElementById('arcBtn').textContent = 'Arcs: ' + (arcsOn ? 'on' : 'off');
+  if (globe) globe.arcsData(arcsOn ? arcCache.__all || [] : []);
+}
+async function pollFlights(force){
+  if (!token) return;
+  try {
+    const d = await api('/api/flights');
+    if (!d.ok) return;
+    lastAircraft = (d.aircraft || []).slice(0, 1400);
+    document.getElementById('flCount').textContent = lastAircraft.length;
+    const t = new Date(d.time * 1000);
+    document.getElementById('flUpdated').textContent = 'Updated: ' + [pad(t.getHours()), pad(t.getMinutes()), pad(t.getSeconds())].join(':');
+    if (!globe) return;
+    globe.pointsData(lastAircraft);
+    globe.labelsData(lastAircraft.slice(0, 90));
+    if (arcsOn) globe.arcsData(arcCache.__all || []);
+  } catch (e) {}
+}
+function resolveArcs(){
+  if (!globeReady || !arcsOn) return;
+  const targets = lastAircraft.filter(a => !arcCache[a.icao24] && !arcResolving.has(a.icao24)).slice(0, 25);
+  targets.forEach(async a => {
+    arcResolving.add(a.icao24);
+    try {
+      const d = await api('/api/flight/' + a.icao24);
+      if (d.ok && d.departure && d.arrival && typeof d.departure.lat === 'number' && typeof d.arrival.lat === 'number') {
+        arcCache[a.icao24] = {
+          dep: { lat: d.departure.lat, lon: d.departure.lon, code: d.departure.icao, city: d.departure.city || d.departure.name },
+          arr: { lat: d.arrival.lat, lon: d.arrival.lon, code: d.arrival.icao, city: d.arrival.city || d.arrival.name },
+          callsign: d.callsign,
+          first: d.est_departure_time, last: d.est_arrival_time,
+          colors: ['rgba(0,191,255,0.7)', 'rgba(0,255,255,0.9)', 'rgba(0,255,200,0.9)']
+        };
+        const all = Object.values(arcCache);
+        arcCache.__all = all.slice(0, 120);
+        if (arcsOn) globe.arcsData(arcCache.__all);
+      }
+    } catch (e) {}
+    arcResolving.delete(a.icao24);
+  });
+}
+async function showFlight(point){
+  const popup = document.getElementById('flightPopup');
+  document.getElementById('fpTitle').textContent = 'Flight ' + point.callsign;
+  document.getElementById('fpRows').innerHTML = '<div class="fp-row"><span class="l">loading route…</span></div>';
+  document.getElementById('fpDepCode').textContent = point.lat.toFixed(1) + '°N';
+  document.getElementById('fpDepCity').textContent = 'current position';
+  document.getElementById('fpArrCode').textContent = point.heading != null ? Math.round(point.heading) + '°' : '—';
+  document.getElementById('fpArrCity').textContent = 'heading';
+  popup.classList.add('show');
+  const live = [
+    ['altitude', (point.altitude != null ? Math.round(point.altitude * 3.28084).toLocaleString() + ' ft' : '—')],
+    ['speed', (point.velocity != null ? Math.round(point.velocity * 1.94384) + ' kt' : '—')],
+    ['country', point.origin_country || '—']
+  ];
+  live.forEach(([k, v]) => addFpRow(k, v));
+  try {
+    const d = await api('/api/flight/' + point.icao24);
+    if (!d.ok) { addFpRow('route', 'unknown / tracked flight'); return; }
+    const dep = d.departure || {}, arr = d.arrival || {};
+    if (d.callsign) document.getElementById('fpTitle').textContent = 'Flight ' + d.callsign;
+    document.getElementById('fpDepCode').textContent = dep.icao || '—';
+    document.getElementById('fpDepCity').textContent = dep.city || dep.name || 'unknown';
+    document.getElementById('fpArrCode').textContent = arr.icao || '—';
+    document.getElementById('fpArrCity').textContent = arr.city || arr.name || 'unknown';
+    addFpRow('departed', d.est_departure_time ? new Date(d.est_departure_time * 1000).toLocaleString() : '—');
+    addFpRow('arrives (est)', d.est_arrival_time ? new Date(d.est_arrival_time * 1000).toLocaleString() : '—');
+    addFpRow('duration', d.est_departure_time && d.est_arrival_time ? fmtDuration(d.est_arrival_time - d.est_departure_time) : '—');
+  } catch (e) {}
+}
+function addFpRow(k, v){
+  const rows = document.getElementById('fpRows');
+  const div = document.createElement('div');
+  div.className = 'fp-row';
+  div.innerHTML = '<span class="l">' + esc(k) + '</span><span class="v">' + esc(v) + '</span>';
+  rows.appendChild(div);
+}
+function fmtDuration(secs){
+  secs = Math.max(0, secs);
+  const h = Math.floor(secs / 3600), m = Math.floor((secs % 3600) / 60);
+  return h + 'h ' + m + 'm';
+}
+function closePopup(){ document.getElementById('flightPopup').classList.remove('show'); }
+
+/* ═══ init ══════════════════════════════════════════════════════════════ */
+window.addEventListener('resize', () => { for (const p of bgParticles) { p.x = Math.random() * W; p.y = Math.random() * H; } });
+setState('CONNECTING');
+if (token) { setTimeout(connectWS, 300); }
+else {
+  document.getElementById('session-id').textContent = 'LOCAL MODE';
+  setMetric('cpu', '—', 0); setMetric('mem', '—', 0);
+  document.getElementById('chatStatus').textContent = 'NO TOKEN — LOGIN REQUIRED';
+  addLog('local mode — no backend', 'sys');
+}
+document.getElementById('encBadge').textContent = location.protocol === 'https:' ? 'secure' : 'local';
+console.log(__ASSISTANT_NAME_JS__ + ' Command Deck v4 — full web client');
 </script>
 </body>
 </html>

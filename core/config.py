@@ -115,6 +115,7 @@ class AppConfig:
     os_system: str = ""
     morning_brief_enabled: bool = True
     camera_index: int = 0
+    gesture_control_enabled: bool = False
     allow_degraded_start: bool = False
 
     # ── Virtual mouse / keyboard (opt-in accessibility feature) ────────────
@@ -138,8 +139,13 @@ class AppConfig:
     def load(cls) -> AppConfig:
         _backup_legacy_config()
         cfg = cls()
-        cfg._load_yaml()
+        # config.yaml is the canonical store for non-secret settings
+        # (assistant_name, user_name, ui_color, theme, ...).  api_keys.json is
+        # the legacy store and only fills gaps, so it loads FIRST and lets
+        # config.yaml win whenever both define the same field.  Secrets
+        # (gemini_api_key, ...) exist only in api_keys.json and are unaffected.
         cfg._load_api_keys()
+        cfg._load_yaml()
         return cfg
 
     def _load_yaml(self):
@@ -206,6 +212,7 @@ class AppConfig:
                 "news_rss_feeds": self.news_rss_feeds,
                 "morning_brief_enabled": self.morning_brief_enabled,
                 "camera_index": self.camera_index,
+                "gesture_control_enabled": self.gesture_control_enabled,
                 "allow_degraded_start": self.allow_degraded_start,
                 "virtual_mouse_enabled": self.virtual_mouse_enabled,
                 "vm_region": self.vm_region,

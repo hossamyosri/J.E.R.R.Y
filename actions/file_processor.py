@@ -3,7 +3,7 @@ file_processor.py — JARVIS Universal File Processor
 
 Supported types:
   image   → describe, ocr, resize, convert, compress, crop
-  pdf     → summarize, extract_text, extract_pages, to_word
+  pdf     → summarize, extract_text, translate_hint, analyze, reformat, info, to_word
   docx    → summarize, extract_text, reformat, translate_hint
   txt/md  → summarize, reformat, translate_hint, word_count
   csv     → analyze, filter, sort, convert, stats
@@ -298,9 +298,8 @@ def _process_text_doc(path: Path, file_type: str, action: str,
     }
 
     if action not in prompt_map:
-
-        action  = "custom"
         instruction = action
+        action = "custom"
 
     try:
         model    = _gemini_client()
@@ -779,6 +778,25 @@ def _process_pptx(path: Path, action: str, params: dict, speak=None) -> str:
 
     return f"Unknown PPTX action: '{action}'. Try: summarize, extract_text, analyze"
 
+# Global action aliases — maps common/ambiguous action names to the
+# actual supported action for each file type. Applied before dispatch
+# so the LLM doesn't need to remember exact per-type action names.
+ACTION_ALIASES = {
+    "pdf": {
+        "convert": "to_word",
+        "export": "to_word",
+        "read": "extract_text",
+        "transcribe": "extract_text",
+        "ocr": "extract_text",  # NOTE: not true OCR, falls back to text extraction
+    },
+}
+
+def _normalize_action(file_type: str, action: str) -> str:
+    """Translate a possibly-ambiguous action name to the canonical
+    action supported by the handler for this file_type. Returns the
+    original action unchanged if no alias is defined."""
+    return ACTION_ALIASES.get(file_type, {}).get(action, action)
+
 def file_processor(parameters: dict, player=None, speak=None) -> str:
     file_path_str = parameters.get("file_path", "").strip()
     if not file_path_str:
@@ -792,6 +810,7 @@ def file_processor(parameters: dict, player=None, speak=None) -> str:
 
     file_type   = _detect_type(path)
     action      = (parameters.get("action") or "").lower().strip()
+    action      = _normalize_action(file_type, action)
     instruction = parameters.get("instruction", "")
     params      = {**parameters, "instruction": instruction}
 

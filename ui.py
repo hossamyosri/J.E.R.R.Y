@@ -52,11 +52,28 @@ API_FILE   = CONFIG_DIR / "api_keys.json"
 
 
 def _read_full_config() -> dict:
-    """Read api_keys.json config dict. Returns {} on any error."""
+    """Merge config.yaml (canonical) + api_keys.json into one dict.
+
+    config.yaml wins for shared non-secret settings (assistant_name,
+    user_name, ui_color, theme, ...); api_keys.json only fills in fields that
+    config.yaml does not define (e.g. secrets).  Returns {} on any error.
+    """
+    data: dict = {}
     try:
-        return json.loads(API_FILE.read_text(encoding="utf-8"))
+        _y = CONFIG_DIR / "config.yaml"
+        if _y.exists():
+            import yaml as _yaml
+            data.update(_yaml.safe_load(_y.read_text(encoding="utf-8")) or {})
     except Exception:
-        return {}
+        pass
+    try:
+        data.update(
+            {k: v for k, v in json.loads(API_FILE.read_text(encoding="utf-8")).items()
+             if k not in data}
+        )
+    except Exception:
+        pass
+    return data
 
 
 def _mirror_runtime_config(cfg) -> None:
@@ -72,6 +89,8 @@ def _mirror_runtime_config(cfg) -> None:
     try:
         data = _read_full_config()
         data.update({
+            "assistant_name":     cfg.assistant_name or get_assistant_name(),
+            "user_name":          cfg.user_name or get_user_name(),
             "wake_word_enabled":  bool(cfg.wake_word_enabled),
             "wake_word":          cfg.wake_word or "hey_jarvis",
             "wake_sensitivity":   float(cfg.wake_sensitivity or 0.5),
@@ -4562,6 +4581,7 @@ class RemoteKeyOverlay(QWidget):
 
 class MainWindow(QMainWindow):
     _log_sig        = pyqtSignal(str)
+    _name_sig       = pyqtSignal(str)          # thread-safe: assistant name changed → refresh name UI
     _state_sig      = pyqtSignal(str)
     _content_sig    = pyqtSignal(str, str)   # (title, text) — thread-safe content display
     _reconfig_sig   = pyqtSignal()           # trigger setup overlay from any thread
@@ -4599,7 +4619,7 @@ class MainWindow(QMainWindow):
         if _ui_color and _ui_color.lower() != DEFAULT_UI_COLOR:
             apply_ui_accent(_ui_color)
 
-        self.setWindowTitle(f"{_display} — MARK XLIX")
+        self.setWindowTitle(_display)
         self.setMinimumSize(_MIN_W, _MIN_H)
         self.resize(_DEFAULT_W, _DEFAULT_H)
 
@@ -4735,6 +4755,7 @@ class MainWindow(QMainWindow):
         self._update_metrics()
 
         self._log_sig.connect(self._log.append_log)
+        self._name_sig.connect(self._apply_assistant_name_ui)
         self._state_sig.connect(self._apply_state)
         self._content_sig.connect(self._show_content)
         self._reconfig_sig.connect(self._show_setup)
@@ -4941,10 +4962,20 @@ class MainWindow(QMainWindow):
         self.hud.update()
         self._log.append_log(f"SYS: HUD view → {nxt}")
 
-    def _start_gesture_camera(self, reason: str = "button") -> bool:
+    def _start_gesture_camera(self, reason: str = "button", switch_view: bool = True) -> bool:
         """Start the gesture/camera pipeline (idempotent). Returns True if the
         camera is live, False if deps are missing or the device failed to open.
-        Shared by the manual HUD button and the virtual-mouse enable path."""
+
+        Shared by the manual HUD button and the virtual-mouse enable path.
+
+        ``switch_view`` controls whether the HUD flips to the camera page:
+        - the manual "Camera Gesture Mode" button passes the default ``True``
+          (start the camera AND show the camera feed — the expected UX for an
+          explicit click);
+        - the passive virtual-mouse auto-arm (``virtual_mouse_enabled`` at
+          startup / in settings) passes ``False`` so the camera starts silently
+          in the background and the HUD STAYS on the normal voice page.
+        """
         self._init_gesture()
         if not self._gesture or not self._gesture.available:
             self._gesture_btn.setChecked(False)
@@ -4964,20 +4995,25 @@ class MainWindow(QMainWindow):
                 "or blocked by permissions?")
             return False
         self._gesture_active = True
-        self._hud_cam_stack.setCurrentIndex(1)
+        if switch_view:
+            self._hud_cam_stack.setCurrentIndex(1)
         self._gesture_btn.setChecked(True)
         self._log.append_log(
             f"SYS: Gesture control activated ({reason}) — camera feed active")
         return True
 
-    def _stop_gesture_camera(self, reason: str = "button"):
-        """Stop the gesture/camera pipeline (idempotent)."""
+    def _stop_gesture_camera(self, reason: str = "button", switch_view: bool = True):
+        """Stop the gesture/camera pipeline (idempotent).  ``switch_view`` is
+        the mirror of ``_start_gesture_camera``: the manual button flips back
+        to the voice HUD; a passive virtual-mouse disarm leaves the current
+        page untouched."""
         if not self._gesture_active:
             self._gesture_btn.setChecked(False)
             return
         self._gesture.stop()
         self._gesture_active = False
-        self._hud_cam_stack.setCurrentIndex(0)
+        if switch_view:
+            self._hud_cam_stack.setCurrentIndex(0)
         self._cam_live_lbl.clear()
         self._gesture_btn.setChecked(False)
         self._log.append_log(f"SYS: Gesture control deactivated ({reason})")
@@ -4994,7 +5030,14 @@ class MainWindow(QMainWindow):
         Enabling ensures the gesture/camera pipeline is running so the raw
         landmark stream reaches the VirtualMachine (this was the gap: the
         config flag alone never started the camera).  Disabling exits MOUSE
-        mode and stops a pipeline we auto-started."""
+        mode and stops a pipeline you auto-started.
+
+        Idempotent: a single settings save funnels into BOTH this direct call
+        (via ``applied``) and a queued call (via the config bus), so the same
+        logical change would otherwise trigger two camera restarts.  The early
+        returns below make repeated same-state calls true no-ops — the camera
+        is touched at most once per real on/off transition.
+        """
         if not enabled:
             if self._vm is not None and self._vm.is_active:
                 self._vm.toggle_mode(reason="Config disabled")
@@ -5005,11 +5048,15 @@ class MainWindow(QMainWindow):
                 self._kbd_overlay.hide()
             self._kbd_btn.setChecked(False)
             if self._vm_auto_camera and self._gesture_active:
-                self._stop_gesture_camera(reason="virtual mouse disabled")
+                self._stop_gesture_camera(reason="virtual mouse disabled", switch_view=False)
             self._vm_auto_camera = False
             return
 
-        if self._start_gesture_camera(reason="virtual mouse enabled"):
+        if self._vm_auto_camera and self._gesture_active:
+            # Already armed and streaming: nothing to do (second enable that
+            # slides in from the config bus / a repeat save must not reopen).
+            return
+        if self._start_gesture_camera(reason="virtual mouse enabled", switch_view=False):
             self._vm_auto_camera = True
             self._update_vm_from_config()
             self._log.append_log(
@@ -5311,6 +5358,7 @@ class MainWindow(QMainWindow):
         Tries win32com (pywin32) first; falls back to wscript.exe + VBScript.
         wscript.exe is a GUI-mode host — it never opens a console window.
         """
+        _asst = get_assistant_name().strip() or "Assistant"
         # ── Option 1: pywin32 (pure Python COM, zero subprocess) ──────────
         try:
             from win32com.client import Dispatch   # type: ignore
@@ -5319,7 +5367,7 @@ class MainWindow(QMainWindow):
             sc.TargetPath       = target
             sc.Arguments        = f'"{args}"'
             sc.WorkingDirectory = work_dir
-            sc.Description      = "J.A.R.V.I.S AI Assistant"
+            sc.Description      = f"{_asst} AI Assistant"
             sc.IconLocation     = icon_loc
             sc.save()
             return
@@ -5334,7 +5382,7 @@ class MainWindow(QMainWindow):
             f'sc.TargetPath = "{target}"',
             f'sc.Arguments = Chr(34) & "{args}" & Chr(34)',
             f'sc.WorkingDirectory = "{work_dir}"',
-            'sc.Description = "J.A.R.V.I.S AI Assistant"',
+            f'sc.Description = "{_asst} AI Assistant"',
             f'sc.IconLocation = "{icon_loc}"',
             'sc.Save',
         ])
@@ -5445,6 +5493,12 @@ class MainWindow(QMainWindow):
         python  = Path(sys.executable)
         desktop = self._get_desktop_dir()
 
+        _asst = get_assistant_name().strip() or "Assistant"
+        _disp = _asst.upper()
+        _invalid = '<>:"/\\|?*'
+        _file = "".join("-" if c in _invalid or ord(c) < 32 else c for c in _asst).strip() or "Assistant"
+        _plist = _asst.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
         # Arc-reactor icon (.ico — also exported as .png for Linux/macOS)
         ico_path = Path(__file__).resolve().parent / "config" / "jarvis.ico"
         if not ico_path.exists():
@@ -5457,14 +5511,14 @@ class MainWindow(QMainWindow):
             if _os == "Windows":
                 pythonw  = python.parent / "pythonw.exe"
                 target   = str(pythonw if pythonw.exists() else python)
-                lnk      = str(desktop / "J.A.R.V.I.S.lnk")
+                lnk      = str(desktop / f"{_file}.lnk")
                 icon_loc = str(ico_path) if ico_path.exists() else f"{target},0"
                 self._create_lnk_windows(lnk, target, str(script),
                                          str(script.parent), icon_loc)
 
             # ── macOS — proper .app bundle (no Terminal window) ───────────────
             elif _os == "Darwin":
-                app     = desktop / "J.A.R.V.I.S.app"
+                app     = desktop / f"{_file}.app"
                 mac_dir = app / "Contents" / "MacOS"
                 res_dir = app / "Contents" / "Resources"
                 mac_dir.mkdir(parents=True, exist_ok=True)
@@ -5472,7 +5526,7 @@ class MainWindow(QMainWindow):
 
                 # Launcher executable (bash — runs as background process,
                 # macOS does NOT open Terminal for executables inside .app bundles)
-                launcher = mac_dir / get_assistant_name()
+                launcher = mac_dir / _file
                 launcher.write_text(
                     "#!/usr/bin/env bash\n"
                     f'cd "{script.parent}"\n'
@@ -5490,7 +5544,7 @@ class MainWindow(QMainWindow):
                     '  <key>CFBundleExecutable</key><string>JARVIS</string>\n'
                     '  <key>CFBundleIdentifier</key>'
                     '<string>com.jarvis.assistant</string>\n'
-                    '  <key>CFBundleName</key><string>J.A.R.V.I.S</string>\n'
+                    f'  <key>CFBundleName</key><string>{_plist}</string>\n'
                     '  <key>CFBundlePackageType</key><string>APPL</string>\n'
                     '  <key>CFBundleVersion</key><string>1.0</string>\n'
                     '</dict></plist>\n'
@@ -5528,10 +5582,10 @@ class MainWindow(QMainWindow):
                         png_path = ico_path  # fallback to .ico
 
                 icon_line = f"Icon={png_path}\n" if png_path.exists() else ""
-                desk = desktop / "J.A.R.V.I.S.desktop"
+                desk = desktop / f"{_file}.desktop"
                 desk.write_text(
                     "[Desktop Entry]\n"
-                    "Name=J.A.R.V.I.S\n"
+                    f"Name={_disp}\n"
                     f"Exec={python} {script}\n"
                     f"Path={script.parent}\n"
                     "Type=Application\n"
@@ -5541,7 +5595,7 @@ class MainWindow(QMainWindow):
                 )
                 desk.chmod(desk.stat().st_mode | 0o755)
 
-            self._log.append_log("SYS: Desktop shortcut created.")
+            self._log.append_log(f"SYS: Desktop shortcut created — {_disp}")
         except Exception as e:
             self._log.append_log(f"ERR: Shortcut failed — {e}")
 
@@ -5676,7 +5730,8 @@ class MainWindow(QMainWindow):
             l.setStyleSheet(f"color: {color}; background: transparent;")
             return l
 
-        lay.addWidget(_badge("MARK XLIX", C.PRI_DIM))
+        self._brand_lbl = _badge(self._assistant_name.upper(), C.PRI_DIM)
+        lay.addWidget(self._brand_lbl)
         lay.addSpacing(8)
         self._drawer_btn = QPushButton("⚙")
         self._drawer_btn.setFixedSize(26, 26)
@@ -6646,15 +6701,43 @@ class MainWindow(QMainWindow):
         if apply_ui_accent(hex_color):
             retheme_all_widgets(old, current_palette())
 
-    def _apply_name_update(self, name: str, user_name: str, ui_color: str = ""):
-        """Update all name/theme-dependent UI elements and persist to config."""
+    def set_assistant_name(self, name: str):
+        """Thread-safe public API: refresh every name-bearing UI element.
+        MainWindow._name_sig queues to the GUI thread; does not persist."""
+        self._name_sig.emit((name or get_assistant_name()).strip())
+
+    def _apply_assistant_name_ui(self, name: str):
+        """Slot for _name_sig: repaint the name across the whole UI."""
         self._assistant_name = name.strip() or get_assistant_name()
         display = self._assistant_name.upper()
-        self.setWindowTitle(f"{display} — MARK XLIX")
-        self._title_lbl.setText(display)
-        self._sub_lbl.setText(get_subtitle())
-        self._log._ai_name_lc = self._assistant_name.lower()
-        self.hud._assistant_name = display
+        self.setWindowTitle(display)
+        _bl = getattr(self, "_brand_lbl", None)
+        if _bl is not None:
+            _bl.setText(display)
+        _tl = getattr(self, "_title_lbl", None)
+        if _tl is not None:
+            _tl.setText(display)
+        _sl = getattr(self, "_sub_lbl", None)
+        if _sl is not None:
+            _sl.setText(get_subtitle())
+        try:
+            self._log._ai_name_lc = self._assistant_name.lower()
+        except Exception:
+            pass
+        try:
+            self.hud._assistant_name = display
+        except Exception:
+            pass
+
+    def _apply_name_update(self, name: str, user_name: str, ui_color: str = ""):
+        """Update all name/theme-dependent UI elements and persist to config.
+
+        The canonical store is config.yaml (via the shared AppConfig instance,
+        which keeps api_keys.json mirrored for legacy readers).  The direct
+        api_keys.json write below is only a fallback when no AppConfig is
+        attached yet.
+        """
+        self._apply_assistant_name_ui(name)
 
         color_changed = False
         if ui_color:
@@ -6665,17 +6748,29 @@ class MainWindow(QMainWindow):
                 color_changed = old["PRI"] != C.PRI
 
         try:
-            data = _read_full_config()
-            data["assistant_name"] = self._assistant_name
-            data["user_name"] = user_name.strip()
-            if ui_color:
-                data["ui_color"] = ui_color.strip().lower()
-            # Save current theme
-            from config.themes import theme_manager as _tm
-            if _tm.current:
-                data["theme"] = _tm.current.name
-            API_FILE.write_text(json.dumps(data, indent=4), encoding="utf-8")
-            self._log.append_log(f"SYS: Identity updated — {display}")
+            cfg = getattr(self, "_app_config", None)
+            if cfg is not None:
+                kwargs = {
+                    "assistant_name": self._assistant_name,
+                    "user_name": user_name.strip(),
+                }
+                if ui_color:
+                    kwargs["ui_color"] = ui_color.strip().lower()
+                from config.themes import theme_manager as _tm
+                if _tm.current:
+                    kwargs["theme"] = _tm.current.name
+                cfg.update(**kwargs)   # saves config.yaml AND mirrors api_keys.json
+            else:
+                data = _read_full_config()
+                data["assistant_name"] = self._assistant_name
+                data["user_name"] = user_name.strip()
+                if ui_color:
+                    data["ui_color"] = ui_color.strip().lower()
+                from config.themes import theme_manager as _tm
+                if _tm.current:
+                    data["theme"] = _tm.current.name
+                API_FILE.write_text(json.dumps(data, indent=4), encoding="utf-8")
+            self._log.append_log(f"SYS: Identity updated — {self._assistant_name.upper()}")
             if color_changed:
                 self._log.append_log(f"SYS: UI colour applied — {ui_color}")
         except Exception as e:
@@ -6846,6 +6941,10 @@ class JarvisUI:
     def muted(self, v: bool):
         if v != self._win._muted:
             self._win._toggle_mute()
+
+    def set_assistant_name(self, name: str):
+        """Thread-safe: repaint every name-bearing UI element (no persist)."""
+        self._win.set_assistant_name(name)
 
     @property
     def current_file(self) -> str | None:
