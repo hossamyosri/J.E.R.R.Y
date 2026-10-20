@@ -87,6 +87,7 @@ from actions.proactive         import ProactiveEngine
 from actions.background_monitor import (
     add_monitor, remove_monitor, list_monitors, check_all as monitor_check_all,
 )
+from core import shutdown_intent
 from actions.creative_tools import creative_tool
 from memory.config_manager     import get_brief_enabled
 from core.config import AppConfig, BASE_DIR, API_KEYS_PATH
@@ -173,6 +174,20 @@ def _transient_connect_failure(exc: BaseException, err_str: str) -> bool:
 def _get_api_key() -> str:
     with open(API_CONFIG_PATH, "r", encoding="utf-8") as f:
         return json.load(f)["gemini_api_key"]
+
+
+def _get_optional_key(name: str) -> str:
+    """Read one non-critical credential field from config/api_keys.json.
+
+    Returns "" when the field/file is absent — never raises, never logs the
+    value (only used to plumb optional engine credentials, e.g. the
+    ElevenLabs TTS key, into their consumer in-memory).
+    """
+    try:
+        with open(API_CONFIG_PATH, "r", encoding="utf-8") as f:
+            return str(json.load(f).get(name) or "")
+    except Exception:
+        return ""
 
 
 def _load_system_prompt() -> str:
@@ -379,11 +394,11 @@ TOOL_DECLARATIONS = [
     },
     {
         "name": "file_controller",
-        "description": "Manages files and folders: list, create, delete, move, copy, rename, read, write, find, disk usage.",
+        "description": "Manages files and folders: list, create, delete, move, copy, rename, read, write, find, open, disk usage.",
         "parameters": {
             "type": "OBJECT",
             "properties": {
-                "action":      {"type": "STRING", "description": "list | create_file | create_folder | delete | move | copy | rename | read | write | find | largest | disk_usage | organize_desktop | info"},
+                "action":      {"type": "STRING", "description": "list | create_file | create_folder | delete | move | copy | rename | read | write | find | largest | disk_usage | organize_desktop | info | open"},
                 "path":        {"type": "STRING", "description": "File/folder path or shortcut: desktop, downloads, documents, home"},
                 "destination": {"type": "STRING", "description": "Destination path for move/copy"},
                 "new_name":    {"type": "STRING", "description": "New name for rename"},
@@ -1127,6 +1142,13 @@ class JarvisLive:
         ``open_app`` is owned by ``OpenAppSkill`` and never reaches us).
         """
         try:
+            if action_id in ("file_list", "file_create_file", "file_create_folder"):
+                # Phase 17: deterministic filesystem fast-path.  The SAME
+                # ActionGuard chokepoint as the LLM tool path authorizes the
+                # (tool, exact args) pair first — these intents can only
+                # express list / create_file / create_folder (lowest-risk
+                # tier), and everything still fails closed.
+                return self._run_local_file_intent(action_id, data)
             if action_id == "mute":
                 if not self.ui.muted:
                     self.ui.toggle_mute()
@@ -1176,6 +1198,49 @@ class JarvisLive:
             logger.exception("Intent action %r failed", action_id)
             return ""
         return ""
+
+    def _run_local_file_intent(self, action_id: str, data: dict) -> str:
+        """Execute a deterministic file-list/create intent WITHOUT the LLM.
+
+        Flow: intent router match -> ActionGuard authorize (same policy as
+        model tool calls) -> actions.file_controller.  Runs on the local
+        voice / text worker thread; a confirm-tier outcome opens the HUD
+        confirmation dialog exactly like _execute_tool does.
+        """
+        from actions.file_controller import file_controller as _fc
+        from core.action_guard import ActionDenied, authorize as _authorize
+
+        data = dict(data or {})
+        path = str(data.get("path") or "desktop")
+        if action_id == "file_list":
+            args = {"action": "list", "path": path}
+        elif action_id == "file_create_file":
+            name = str(data.get("file_name") or "").strip(" .!؟?،؛:")
+            if not name:
+                return ""
+            args = {"action": "create_file", "path": path, "name": name,
+                    "content": ""}
+        elif action_id == "file_create_folder":
+            name = str(data.get("folder_name") or "").strip(" .!؟?،؛:")
+            if not name:
+                return ""
+            args = {"action": "create_folder", "path": path, "name": name}
+        else:
+            return ""
+        try:
+            _authorize(
+                "file_controller", args,
+                confirmer=lambda _rid, title, detail: (
+                    getattr(self.ui.request_confirmation(title, detail),
+                            "answer", None) is True
+                ),
+            )
+        except ActionDenied as denied:
+            logger.info("Local file intent denied: %s %s", action_id, denied)
+            self.ui.write_log(f"SYS: blocked {args['action']} — {denied}")
+            return "That file action was blocked by the safety policy."
+        result = _fc(parameters=args, player=self.ui)
+        return result or "Done."
 
     def _request_shutdown(self) -> None:
         """Request full shutdown from any thread.
@@ -1573,6 +1638,7 @@ class JarvisLive:
                 "tts_engine": self.config.tts_engine,
                 "tts_voice": self.config.tts_voice,
                 "tts_speed": self.config.tts_speed,
+                "elevenlabs_api_key": _get_optional_key("elevenlabs_api_key"),
             })
             self._local_tts_player = player
             self._tts_player_key = (
@@ -2045,6 +2111,11 @@ class JarvisLive:
                                 logger.info("Voice shutdown: %r", full_in)
                                 self.ui.write_log("SYS: Shutdown requested.")
                                 self._request_shutdown()
+                                in_buf = []
+                                # Do NOT continue conversational handling
+                                # (memory/session-log/dashboard echo) for a
+                                # turn that is closing the application.
+                                continue
                             if full_in:
                                 self.ui.write_log(f"You: {full_in}")
                                 self._session_log.append(f"User: {full_in}")
@@ -2406,22 +2477,23 @@ class JarvisLive:
         self.ui.write_log("SYS: Phone connected via Remote Dashboard.")
         self.ui.notify_phone_connected()
 
-    _SHUTDOWN_KEYWORDS = frozenset({
-        "close yourself", "shutdown", "shut down", "shut yourself down",
-        "goodbye", "bye", "exit", "quit", "stop jarvis",
-        "kapat kendini", "kapan", "güle güle",  # Turkish shutdown phrases
-        # Arabic shutdown phrases (incl. common hamza spelling variants)
-        "اقفل نفسك", "أقفل نفسك", "إقفل نفسك",
-        "اغلق نفسك", "أغلق نفسك", "إغلق نفسك",
-    })
+    _SHUTDOWN_KEYWORDS = frozenset(
+        shutdown_intent.SHUTDOWN_PHRASES
+    )   # raw phrase table (matching itself runs through shutdown_intent)
 
     def _is_shutdown_command(self, text: str) -> bool:
         """Exact-phrase check for a shutdown request (no LLM interpretation).
 
         Shared by every user-input path — main chat, Gemini Live voice, local
         STT (wake word / push-to-talk), and the phone dashboard — so a clear
-        phrase match triggers an actual app shutdown from anywhere."""
-        return (text or "").strip().lower().rstrip(".!؟?،؛") in self._SHUTDOWN_KEYWORDS
+        phrase match triggers an actual app shutdown from anywhere.
+
+        Matching is deterministic (zero network/LLM cost) and operates on a
+        normalized utterance (Arabic hamza/ta-marbuta folding, punctuation
+        stripped, spacing collapsed, casefolded), so STT variance no longer
+        makes the phrase fall through to the model as a normal query.
+        """
+        return shutdown_intent.is_shutdown_phrase(text)
 
     async def _process_dashboard_commands(self) -> None:
         while True:
@@ -2435,13 +2507,13 @@ class JarvisLive:
                 # Text-based shutdown — since shutdown_jarvis was removed
                 # from TOOL_DECLARATIONS to prevent auto-firing from ambient
                 # mic audio, typed shutdown commands are handled directly here.
+                # Reuses _request_shutdown (the shared teardown: persist the
+                # summary once, set the exit event, arm the hard-exit
+                # watchdog) instead of a second inline implementation.
                 if self._is_shutdown_command(text):
                     logger.info("Dashboard text shutdown: %r", text)
                     self.ui.write_log("SYS: Shutdown requested (remote).")
-                    self._exit_event.set()
-                    _timer = threading.Timer(SHUTDOWN_HARD_TIMEOUT, self._force_exit)
-                    _timer.daemon = True
-                    _timer.start()
+                    self._request_shutdown()
                     continue
 
                 for _ in range(80):

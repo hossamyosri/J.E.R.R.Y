@@ -58,16 +58,26 @@ def test_launch_windows_which_branch_is_fast(fake_popen, monkeypatch):
 
 
 def test_launch_windows_uri_branch_is_fast(fake_popen, monkeypatch):
-    """The ':' (protocol URI) branch must not sleep after the launch."""
+    """The ':' (protocol URI) branch must not sleep after the launch.
+
+    Phase 18 (S-3) replaced ``Popen(f"start {uri}", shell=True)`` with
+    validated ``os.startfile(uri)`` — the latency contract (no blocking
+    sleep) is unchanged.
+    """
     # which() finds nothing for a URI, so the code reaches the ':' branch.
     monkeypatch.setattr(open_app_mod.shutil, "which", lambda _n, **_k: None)
+    startfile_calls = []
+    monkeypatch.setattr(
+        open_app_mod.os, "startfile", lambda uri: startfile_calls.append(uri)
+    )
 
     start = time.monotonic()
     ok = open_app_mod._launch_windows("ms-settings:")
     elapsed = time.monotonic() - start
 
     assert ok is True
-    assert fake_popen.calls == [("start ms-settings:",)]
+    assert startfile_calls == ["ms-settings:"]
+    assert fake_popen.calls == [], "URI launch must not create a shell process"
     assert elapsed < 0.3, f"URI branch took {elapsed:.3f}s — blocking sleep regression"
 
 

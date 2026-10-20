@@ -223,10 +223,179 @@ def _profile_canon() -> str:
 
 # ── Per-tool classification rules (evidence-based) ───────────────────────────
 
+# file_controller path shortcuts (mirrors actions.file_controller._resolve_path).
+# Protected-root / other-profile refusal still runs independently in
+# validate_machine_paths; this mapping only decides confirm-vs-allow so the
+# "user's own desktop" counts as the user's workspace.
+_FC_SHORTCUT_DIRS = (
+    "desktop", "downloads", "documents", "pictures", "music", "videos",
+)
+# file_controller actions that are always consequential regardless of location.
+_FC_ALWAYS_CONFIRM = {"delete", "organize_desktop"}
+# file_controller actions that may modify the filesystem.
+_FC_MUTATING = {
+    "create_file", "create_folder", "write", "rename", "move", "copy", "open",
+}
+
+
+def _fc_path_inside_profile(raw: str, profile: str) -> bool:
+    """True when a file_controller *base path* arg targets the user's workspace.
+
+    Shortcuts ("desktop", "home", ...) map under the current profile;
+    absolute paths are checked against the canonical profile prefix.  A
+    path that cannot be canonicalized (UNC, device, drive-relative, stray
+    colon, any ``..``) is NOT considered inside -> confirm (fail safe).
+    The hard protected-root refusal still runs in validate_machine_paths.
+    """
+    if not raw:
+        return True      # empty -> file_controller defaults to desktop (inside)
+    lower = raw.strip().lower()
+    if lower in _FC_SHORTCUT_DIRS or lower == "home":
+        return True
+    kind, canon = _canon_windows(raw)
+    if kind != "ok" or not canon:
+        return False
+    return bool(profile) and (
+        canon == profile or canon.startswith(profile + "\\")
+    )
+
+
+def _fc_inside_profile(args: dict) -> bool:
+    """All *path-like* args of a file_controller call target the user's
+    own profile, and single-element args (name/new_name) contain no
+    traversal elements."""
+    profile = _profile_canon()
+    if not profile:
+        return False     # cannot prove it is inside -> confirm
+    for key, default in (("path", "desktop"), ("destination", "")):
+        v = str(args.get(key) or default)
+        if not _fc_path_inside_profile(v, profile):
+            return False
+    for key in ("name", "new_name"):
+        v = args.get(key)
+        if isinstance(v, str) and v:
+            parts = [p for p in v.replace("/", "\\").split("\\") if p]
+            if ".." in parts or len(parts) > 1:
+                return False
+    return True
+
+
+def _fc_target_abs(args: dict, key: str) -> str:
+    """Approximate absolute path for a file_controller target (read-only
+    policy use): shortcut-expanded, canonicalized; '' if it cannot be.
+
+    For ``key == "path"`` the effective target is base (+ args["name"]);
+    for ``key == "destination"`` it is the canonical destination itself.
+    """
+    profile = _profile_canon()
+
+    def _canon_base(raw: str) -> str:
+        lower = raw.strip().lower()
+        if lower == "home" and profile:
+            return profile
+        if lower in _FC_SHORTCUT_DIRS and profile:
+            return f"{profile}\\{lower}"
+        kind, canon = _canon_windows(raw)
+        return canon if kind == "ok" else ""
+
+    if key == "destination":
+        return _canon_base(str(args.get("destination") or ""))
+
+    base = _canon_base(str(args.get("path") or "desktop"))
+    if not base:
+        return ""
+    name = str(args.get("name") or "").strip()
+    if not name:
+        return base
+    kind, canon = _canon_windows(f"{base}\\{name}")
+    return canon if kind == "ok" else ""
+
+
+def _fs_exists(path: str) -> bool:
+    """Read-only existence probe for the overwrite/confirm decision.
+
+    Any stat error is treated as "exists" so policy can never over-allow
+    (fail closed towards confirmation).
+    """
+    if not path:
+        return True
+    try:
+        return os.path.exists(path)
+    except Exception:
+        return True
+
+
 def _f_file_controller(args):
     action = str(args.get("action", "")).lower()
-    if action in ("delete", "write", "move", "copy", "rename", "organize_desktop"):
-        return "confirm", f"file {args.get('action') or 'operation'} on {args.get('path') or args.get('name') or 'path'}"
+
+    # Read-only tier — unchanged (§4 tier 1).
+    if action in ("read", "list", "find", "largest", "disk_usage", "info"):
+        return "allow", None
+
+    # Always consequential, regardless of location.
+    if action in _FC_ALWAYS_CONFIRM:
+        return "confirm", (
+            f"file {args.get('action') or 'operation'} on "
+            f"{args.get('path') or args.get('name') or 'path'}"
+        )
+
+    # Unknown action -> fail closed to confirmation.
+    if action not in _FC_MUTATING:
+        return "confirm", f"unknown file operation '{args.get('action')}'"
+
+    # Low-risk user-level operations (Phase 17 Part 4): create/rename/
+    # move/copy/open inside approved user locations run WITHOUT a
+    # confirmation prompt — Windows permissions alone govern them.
+    if not _fc_inside_profile(args):
+        return "confirm", (
+            f"file {action} outside the user's own folders or with a "
+            f"traversal/nested name (path={args.get('path')!r}, "
+            f"destination={args.get('destination')!r})"
+        )
+
+    # Overwrite protection: writing/creating over an existing file needs
+    # confirmation; appending never overwrites.
+    if action in ("create_file", "write"):
+        target = _fc_target_abs(args, "path")
+        if _fs_exists(target):
+            if action == "write" and args.get("append"):
+                return "allow", None
+            verbed = "Overwriting" if action == "write" else "Creating over"
+            return "confirm", f"{verbed} the existing file {target}"
+        return "allow", None
+
+    # move/copy landing on an existing file would overwrite it.
+    if action in ("move", "copy"):
+        dst = _fc_target_abs(args, "destination")
+        if not dst:
+            return "confirm", (
+                f"file {action} destination could not be verified"
+            )
+        landing = dst
+        if _fs_exists(dst):
+            try:
+                if os.path.isdir(dst):
+                    # file_controller lands the (base/name) source name in dst
+                    src_base = str(args.get("path") or "desktop")
+                    src_name = str(args.get("name") or "").strip() or (
+                        src_base.replace("\\", "/").rstrip("/\\").split("/")[-1]
+                        or ""
+                    )
+                    if src_name:
+                        landing = f"{dst}\\{src_name}"
+            except Exception:
+                return "confirm", f"file {action} destination could not be verified"
+        if landing and _fs_exists(landing):
+            try:
+                if not os.path.isdir(landing):
+                    return "confirm", (
+                        f"file {action} would overwrite existing {landing}"
+                    )
+            except Exception:
+                return "confirm", f"file {action} could not be verified"
+        return "allow", None
+
+    # rename / create_folder / open inside the user's own profile.
     return "allow", None
 
 
@@ -289,6 +458,24 @@ def _f_creative_tool(args):
     return "confirm", f"creative_tool action '{action or '(unspecified)'}' (fail closed)"
 
 
+def _f_open_app(args):
+    """open_app (actions/open_app.py): launching programs is consequential.
+    A curated application alias runs free so the deterministic voice path
+    stays prompt-free; an LLM/STT-supplied target that is not a known alias
+    converges to a confirmation tier instead of launching unchecked
+    (Phase 18 S-3 closure)."""
+    raw = str(args.get("app_name") or args.get("app") or "").strip()
+    if not raw:
+        return "confirm", "open_app with no application target (fail closed)"
+    try:
+        from actions.open_app import _is_known_alias
+    except Exception:
+        return "confirm", "open_app policy lookup unavailable (fail closed)"
+    if _is_known_alias(raw):
+        return "allow", None
+    return "confirm", f"launching '{raw}' — unrecognized application target"
+
+
 _RULES = {
     "file_controller":     _f_file_controller,
     "desktop_control":     _f_desktop_control,
@@ -301,6 +488,7 @@ _RULES = {
     "file_processor":      _f_file_processor,
     "youtube_video":       _f_youtube_video,
     "creative_tool":       _f_creative_tool,
+    "open_app":            _f_open_app,
 }
 
 

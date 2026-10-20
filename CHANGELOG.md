@@ -5,6 +5,47 @@
 
 ---
 
+## v52.2.0
+
+**Date:** 2026-10-20  
+**Author:** AI (Phases 17-18 — voice shutdown intent, file operations, open_app S-3 closure, TTS key plumbing)
+
+### Summary
+
+Phase 17 made voice shutdown deterministic (normalized Arabic/English phrase matcher reused by all four input paths) and added user-level file capabilities (open/create/rename/move/copy/delete with permission-aware errors and confirmation tiers). Phase 18 closed the open_app shell-string injection surface (S-3) with `shell=False` argument-list execution plus validated URI opening via `os.startfile`, brought `open_app` under ActionGuard (known aliases run free; unknown targets require confirmation), and fixed the ElevenLabs TTS key plumbing so a configured key actually reaches the local player.
+
+### Added
+
+- `core/shutdown_intent.py` — deterministic shutdown-phrase matcher: Unicode normalization (hamza, ta-marbuta, tatweel, bidi controls), whole-utterance exact matching (prevents "اقفل chrome" false positives)
+- `actions/file_controller.py` — `open` action (default-application file/folder open, guarded); `PermissionError` responses state that JARViS never elevates
+- `config/intents.yaml` — three fast-path file intents (`file_list`, `file_create_file`, `file_create_folder`, EN+AR); routed through the same ActionGuard chokepoint
+- `main.py` — `_get_optional_key()` reads non-critical credential fields from `config/api_keys.json` without logging values; ElevenLabs API key plumbed into the local TTS player payload
+- `core/action_guard.py` — `open_app` rule: curated aliases allow (deterministic fast path preserved), unknown LLM/STT-supplied targets require confirmation, missing target fails closed; file-controller confirmation tiers refined (overwrite confirm, in-profile create/rename/move/copy/open allow, delete/organize always confirm)
+- `tests/test_phase17_shutdown_intent.py` (61), `tests/test_phase17_file_operations.py` (34), `tests/test_open_app_security.py` (43), `tests/test_tts_key_plumbing.py` (5) — all offline: stubbed subprocess/players, temp dirs, no mic, no network
+
+### Fixed
+
+- **Shutdown phrases in real voice use** — recognition now survives double spaces, hamza variants, ta-marbuta, punctuation, and bidi marks; bare "اقفل" only closes on a whole-utterance match ("اقفل chrome" never closes). Dashboard branch and Gemini-voice turn handler reuse the single `_request_shutdown()` teardown with exactly-once summary persistence.
+- **S-3 (open_app injection)** — no `shell=True` process creation remains on the Windows launch path: resolved executables start via `Popen([path], shell=False)` (paths with spaces stay a single argument), and protocol URIs (`ms-settings:`, `https://`, app schemes) are validated by a strict no-meta charset and opened through `os.startfile` (ShellExecute — no cmd.exe). Hostile/malformed input falls through to the Start-menu search fallback and can never reach a command interpreter.
+- **ElevenLabs TTS never received its API key** — `config/api_keys.json` carried `elevenlabs_api_key` but the key was never passed to `create_tts_player` (per-utterance synthesis failure). The key is now plumbed in-memory (never logged).
+- Launch latency (v52.1.0) preserved: the open_app URI regression test was updated to assert the new safe startfile semantics with the same no-blocking-sleep contract.
+
+### Validation
+
+- Full test suite: **680 passed** (incl. 61 shutdown-intent, 34 file-operations, 43 open_app-S-3/security, 5 TTS-plumbing regression tests)
+- Focused: 112 lifecycle/shutdown/files + 178 guard/router/open_app/tts/pipeline tests green before the full run
+- No microphone, camera, network/LLM call, or real user file touched during validation; protected-file mtimes unchanged
+
+### Known remaining items (open, not claimed fixed)
+
+- TLS private-key rotation (R1a) still pending approval — `config/certs/jarvis.key` remains on disk, untracked and gitignored, considered compromised; history purge out of scope until rotation approved
+- Live Gemini connectivity (voice channel) still unverified in this network environment (Phase 15 B-1) — the decisive step V-1 (one supervised `python main.py` run capturing the first real connect-failure traceback) remains pending; no connectivity or environment change made this release
+- `test_pptx_generation.py` at repo root still executes on collection and rewrites `test_output.pptx` (N-3) — relocation pending
+- Flaky `test_bails_when_exit_set_during_wait` under cold/heavy runs (N-2) — test-hardening pending
+- LLM-provider naming inconsistency in `config/config.yaml` (N-6) — voice pipeline is hardcoded to Gemini; OpenAI/Ollama fields only steer the text fallback
+
+---
+
 ## v52.1.0
 
 **Date:** 2026-10-20  

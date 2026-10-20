@@ -154,3 +154,38 @@ intents:
       - '\b(?:deactivate|disable|turn off|exit|leave) (?:the )?(?:virtual |hand )?(?:mouse|mouse mode|cursor control)\b'
     response: "Virtual mouse off."
     saved_ms: 200
+
+  # ── Phase 17: deterministic filesystem fast-path ─────────────────────────
+  # Simple file operations skip the LLM entirely: voice/transcript -> these
+  # regexes -> main.py's action dispatcher -> ActionGuard authorize() (the
+  # SAME guard as the LLM tool path, so delete/overwrite/outside-profile
+  # still require confirmation) -> actions.file_controller.  Anything the
+  # regexes cannot express deterministically still falls through to the LLM.
+  - name: file_list
+    action: file_list
+    patterns:
+      - '\b(?:list|show)(?: me)? (?:the )?files(?: in| on)(?: the)? (?P<path>desktop|downloads|documents|pictures|music|videos|home)\s*$'
+      - '^\s*(?:اعرض|اظهر|شوف)(?: لي)? (?:ملفات|الملفات)(?: (?:في|على))?\s*$'
+    response: "Listing files."
+    saved_ms: 800
+    # English captures the target dir; Arabic defaults to the desktop.
+
+  - name: file_create_file
+    action: file_create_file
+    patterns:
+      - '^\s*(?:create|make|new)\s+(?:a\s+)?(?:empty\s+)?file\s+(?:named\s+|called\s+)?(?P<file_name>[\w .\-]+?)(?:\s+(?:in|on)\s+(?:the\s+)?(?P<path>desktop|downloads|documents|pictures|music|videos|home))?\s*$'
+      - '^(?:اعمل|انشئ|أنشئ|سوي)(?: لي)? (?:ملف)(?: اسمه)? (?P<file_name>.+?)\s*$'
+    response: "Creating file."
+    saved_ms: 800
+    # Creates an EMPTY file; content-ful writes still go through the LLM
+    # tool path (and ActionGuard).
+
+  - name: file_create_folder
+    action: file_create_folder
+    patterns:
+      - '^\s*(?:create|make|new)\s+(?:a\s+)?(?:folder|directory)\s+(?:named\s+|called\s+)?(?P<folder_name>[\w .\-]+?)(?:\s+(?:in|on)\s+(?:the\s+)?(?P<path>desktop|downloads|documents|pictures|music|videos|home))?\s*$'
+      - '^(?:اعمل|انشئ|أنشئ|سوي)(?: لي)? (?:فولدر|مجلد)(?: اسمه)? (?P<folder_name>.+?)\s*$'
+    response: "Creating folder."
+    saved_ms: 800
+    # The folder name is captured verbatim; the dispatcher trims it and
+    # hands (create_folder, name) through ActionGuard before executing.

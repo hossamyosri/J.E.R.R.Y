@@ -1,3 +1,5 @@
+import os
+import re
 import time
 import subprocess
 import platform
@@ -81,6 +83,61 @@ def _normalize(raw: str) -> str:
 
     return raw  
 
+
+def _is_known_alias(raw: str) -> bool:
+    """True when *raw* maps to a curated, known application alias.
+
+    Used by the ActionGuard policy so that known application launches stay
+    prompt-free while arbitrary (LLM- or STT-supplied) raw strings converge
+    to a confirmation tier instead of launching unchecked.
+    """
+    key = (raw or "").lower().strip()
+    if not key:
+        return False
+    if key in _APP_ALIASES:
+        return True
+    return any(key in alias or alias in key for alias in _APP_ALIASES)
+
+
+# S-3 (Phase 18): launch-path hardening -------------------------------------------------
+# The Windows launcher previously built shell strings: ``Popen(app_name,
+# shell=True)`` and ``Popen(f"start {app_name}", shell=True)``.  An
+# LLM/STT-supplied app name containing shell metacharacters plus a ':'
+# (e.g. ``x: & calc.exe``) reached cmd.exe → command injection (S-3).
+# Execution is now split by input type, all without a shell:
+#
+#   * executable names  → resolved via shutil.which() and started as a
+#     single-element argument list (Popen([path], shell=False)); paths with
+#     spaces are preserved because the resolved path is one argv element.
+#   * protocol URIs (ms-settings:, https://, mailto:, spotify:, ...) →
+#     validated against a strict URI charset (letter-leading scheme, no
+#     whitespace or shell metacharacters) and handed to os.startfile
+#     (ShellExecute — no cmd.exe involvement).  ShellExecute resolves an
+#     arbitrary registered scheme handler without ever invoking a shell, so
+#     any well-formed scheme is preserved; only ``file:`` is excluded (file
+#     opening belongs to file_controller, which carries full path
+#     validation).  Anything that does not validate falls through to the
+#     Start-menu search fallback, exactly as a failed launch did before.
+_URI_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*:[^&|<>^\"'%\s]*$")
+_EXCLUDED_URI_SCHEMES = ("file",)
+
+
+def _is_safe_windows_uri(app_name: str) -> bool:
+    """Validate a LLM/STT-supplied string as a launchable Windows URI.
+
+    Returns True only for ``<scheme>:<chars>`` strings whose characters
+    cannot form shell metacharacters or whitespace, and whose scheme is not
+    excluded.  The empty remainder (``ms-settings:``) is allowed.
+    """
+    name = (app_name or "").strip()
+    if not name or ":" not in name:
+        return False
+    if not _URI_RE.match(name):
+        return False
+    scheme = name.split(":", 1)[0].lower()
+    return scheme not in _EXCLUDED_URI_SCHEMES
+
+
 def _launch_windows(app_name: str) -> bool:
     # NOTE (Phase 16 latency fix): the fixed time.sleep() calls that used to
     # follow every launch attempt were pure dead time on the command thread —
@@ -88,12 +145,18 @@ def _launch_windows(app_name: str) -> bool:
     # delayed the spoken reply ("open X" used to take ~1.5-2.5s extra). The
     # sleeps that remain below are the keystroke-pacing pauses of the
     # Start-menu fallback, which are functionally required.
+    # NOTE (Phase 18 S-3 fix): both direct process-creation sites were
+    # rewritten without a shell — see the comment above _is_safe_windows_uri.
+    # The Start-menu fallback below (typing the name into the Start search
+    # and pressing Enter) is unchanged: it performs no process creation and
+    # no shell command construction, so it carries no injection surface.
 
-    if shutil.which(app_name) or shutil.which(app_name.split(".")[0]):
+    resolved = shutil.which(app_name) or shutil.which(app_name.split(".")[0])
+    if resolved:
         try:
             subprocess.Popen(
-                app_name,
-                shell=True,
+                [resolved],
+                shell=False,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
@@ -101,9 +164,9 @@ def _launch_windows(app_name: str) -> bool:
         except Exception as e:
             logger.error("open_app subprocess failed: %s", e)
 
-    if ":" in app_name:
+    if _is_safe_windows_uri(app_name):
         try:
-            subprocess.Popen(f"start {app_name}", shell=True)
+            os.startfile(app_name)
             return True
         except Exception:
             pass

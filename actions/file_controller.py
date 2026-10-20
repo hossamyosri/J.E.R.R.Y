@@ -92,6 +92,22 @@ def _format_size(b: int) -> str:
         b /= 1024
     return f"{b:.1f} TB"
 
+
+def _permission_response(op: str, target) -> str:
+    """Report a Windows PermissionError without attempting elevation.
+
+    JARViS never elevates itself: a normal user-level operation that the OS
+    refuses (system/administrator-owned location, other user's profile,
+    locked handle) is reported so the caller can choose a location their
+    account can write, or approve it manually.
+    """
+    return (
+        f"{op} denied by Windows permissions: {target}. "
+        "This location requires Administrator rights and JARViS does not "
+        "elevate automatically. Try a folder inside your own profile "
+        "(Desktop, Documents, Downloads...) or approve the action manually."
+    )
+
 def _safe_trash(target: Path) -> str:
 
     if not _SEND2TRASH:
@@ -130,7 +146,7 @@ def list_files(path: str = "desktop", show_hidden: bool = False) -> str:
         return f"Contents of {target.name}/ ({len(items)} items):\n" + "\n".join(items)
 
     except PermissionError:
-        return f"Permission denied: {path}"
+        return _permission_response("List", target)
     except Exception as e:
         return f"Error listing files: {e}"
 
@@ -144,6 +160,8 @@ def create_file(path: str, name: str = "", content: str = "") -> str:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
         return f"File created: {target.name}"
+    except PermissionError:
+        return _permission_response("File creation", target)
     except Exception as e:
         return f"Could not create file: {e}"
 
@@ -156,6 +174,8 @@ def create_folder(path: str, name: str = "") -> str:
             return f"Access denied: {target}"
         target.mkdir(parents=True, exist_ok=True)
         return f"Folder created: {target.name}"
+    except PermissionError:
+        return _permission_response("Folder creation", target)
     except Exception as e:
         return f"Could not create folder: {e}"
 
@@ -180,7 +200,7 @@ def delete_file(path: str, name: str = "") -> str:
         return _safe_trash(target)
 
     except PermissionError:
-        return f"Permission denied: {path}"
+        return _permission_response("Delete", target)
     except Exception as e:
         return f"Could not delete: {e}"
 
@@ -207,6 +227,8 @@ def move_file(path: str, name: str = "", destination: str = "") -> str:
         shutil.move(str(src), str(dst))
         return f"Moved: {src.name} → {dst.parent.name}/"
 
+    except PermissionError:
+        return _permission_response("Move", src)
     except Exception as e:
         return f"Could not move: {e}"
 
@@ -238,6 +260,8 @@ def copy_file(path: str, name: str = "", destination: str = "") -> str:
 
         return f"Copied: {src.name} → {dst.parent.name}/"
 
+    except PermissionError:
+        return _permission_response("Copy", src)
     except Exception as e:
         return f"Could not copy: {e}"
 
@@ -260,6 +284,8 @@ def rename_file(path: str, name: str = "", new_name: str = "") -> str:
         target.rename(new_path)
         return f"Renamed: {target.name} → {new_name}"
 
+    except PermissionError:
+        return _permission_response("Rename", target)
     except Exception as e:
         return f"Could not rename: {e}"
 
@@ -280,6 +306,8 @@ def read_file(path: str, name: str = "", max_chars: int = 4000) -> str:
             content = content[:max_chars] + f"\n\n[Truncated — {len(content)} total chars]"
         return content
 
+    except PermissionError:
+        return _permission_response("File read", target)
     except Exception as e:
         return f"Could not read file: {e}"
 
@@ -297,6 +325,8 @@ def write_file(path: str, name: str = "", content: str = "",
             f.write(content)
         action = "Appended to" if append else "Written to"
         return f"{action}: {target.name}"
+    except PermissionError:
+        return _permission_response("File write", target)
     except Exception as e:
         return f"Could not write file: {e}"
 
@@ -443,6 +473,39 @@ def organize_desktop() -> str:
         return f"Could not organize desktop: {e}"
 
 
+def open_file(path: str, name: str = "") -> str:
+    """Open a file or folder with its default application (user-level).
+
+    Uses only normal user permissions (``os.startfile`` on Windows) —
+    opening never requires or requests elevation.  The ActionGuard
+    confirmation policy treats ``open`` as a read-only-tier action, so the
+    path-safety checks run and nothing is modified.
+    """
+    target = None
+    try:
+        base   = _resolve_path(path)
+        target = (base / name) if name else base
+        if not _is_safe_path(target):
+            return f"Access denied: {target}"
+        if not target.exists():
+            return f"Not found: {target.name}"
+
+        if _OS == "Windows":
+            os.startfile(str(target))       # noqa: S606 — user-confirmed intent
+        elif _OS == "Darwin":
+            import subprocess
+            subprocess.Popen(["open", str(target)])
+        else:
+            import subprocess
+            subprocess.Popen(["xdg-open", str(target)])
+        return f"Opened: {target.name}"
+
+    except PermissionError:
+        return _permission_response("Open", target)
+    except Exception as e:
+        return f"Could not open: {e}"
+
+
 def get_file_info(path: str, name: str = "") -> str:
     try:
         base   = _resolve_path(path)
@@ -535,6 +598,9 @@ def file_controller(
 
         elif action == "info":
             return get_file_info(path, name=name)
+
+        elif action == "open":
+            return open_file(path, name=name)
 
         else:
             return f"Unknown action: '{action}'"
