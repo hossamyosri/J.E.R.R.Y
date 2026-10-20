@@ -11,6 +11,21 @@ name: CI
 # just what the tests + type-checker import, and the Windows-only / platform-
 # locked packages in requirements.txt are filtered out at install time (they
 # would otherwise fail `pip install` on linux).
+#
+# The optional voice stack (requirements-voice.txt) is likewise NOT installed
+# here. Every voice import in the code is lazy with graceful degradation, and
+# the tests fake or hide those modules (tests/test_wake_word.py fakes/hides
+# openwakeword, tests/test_health_check.py stubs core.tts, engines are passed
+# in as plain fakes). Installing requirements-voice.txt would actively break
+# CI: openwakeword declares
+#     tflite-runtime<3,>=2.8.0 ; platform_system == "Linux"
+# and tflite-runtime publishes wheels only for CPython 3.8–3.11, so pip cannot
+# resolve it on the runner's Python 3.12 ("Could not find a version that
+# satisfies the requirement tflite-runtime<3,>=2.8.0 (from openwakeword)").
+# Local production installs are unaffected: on Windows the marker excludes
+# tflite-runtime and core/voice/wake_word.py already forces the ONNX backend
+# (onnxruntime is pinned in requirements-voice.txt), which fully replaces the
+# tflite runtime.
 
 on:
   push:
@@ -44,17 +59,16 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-          # setup-python keys its pip-cache on these files. The generated
+          # setup-python keys its pip-cache on this file. The generated
           # requirements-ci.txt (below) is derived from requirements.txt, so a
-          # change to either of these bumps the key and refreshes the cache.
+          # change to it bumps the key and refreshes the cache.
           cache-dependency-path: |
             requirements.txt
-            requirements-voice.txt
 
       # System libraries needed on the Ubuntu runner for modules to import:
       #   - libportaudio*  -> sounddevice imports it (os.capture / voice).
       #   - Qt6 runtime    -> ui.py imports PyQt6.QtWidgets (headless GL/xcb).
-      #   - libgomp1       -> onnxruntime (from requirements-voice.txt).
+      #   - libgomp1       -> native BLAS/extension wheels (numpy / scipy).
       - name: Install Linux system dependencies
         run: |
           sudo apt-get update
@@ -153,9 +167,13 @@ jobs:
           PY
 
       - name: Install Python dependencies
+        # Deliberately NOT requirements-voice.txt — see the NOTE at the top
+        # of this workflow (its openwakeword -> tflite-runtime Linux
+        # dependency has no wheel for Python 3.12, and the voice stack is
+        # not needed by the test suite or pyright).
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r requirements-ci.txt -r requirements-voice.txt
+          python -m pip install -r requirements-ci.txt
 
       - name: Run test suite
         run: python -m pytest -q
