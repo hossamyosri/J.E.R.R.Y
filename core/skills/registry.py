@@ -166,15 +166,20 @@ class SkillRegistry:
         enabled skill matched (so the caller can fall back to the LLM).
         """
         ctx = context or self.build_context(text)
+        from core import perf as _perf      # no-op without an open trace
         for skill in self.enabled_skills:
             try:
                 if skill.can_handle(text):
                     logger.info("Skill '%s' matched input: %r", skill.name, text[:80])
+                    _perf.stage("dispatch")
+                    _perf.begin_stage("execute")
                     result = skill.execute(ctx)
+                    _perf.stage("execute")
                     if result is not None:
                         result.skill_name = getattr(skill, "name", "") or type(skill).__name__
                     return result
             except Exception:
+                _perf.stage("execute")
                 logger.exception("Skill '%s' crashed while handling input", skill.name)
         return None
 

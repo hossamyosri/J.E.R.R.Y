@@ -1270,23 +1270,28 @@ function loadScript(src){
     s.src = src; s.onload = res; s.onerror = rej; document.head.appendChild(s);
   });
 }
+function imgAvailable(url){
+  return fetch(url, { method: 'HEAD' }).then(r => r.ok).catch(() => false);
+}
 async function initFlights(){
   if (globeReady) { pollFlights(); return; }
   try {
     await loadScript('/static/vendor/three.min.js');
     await loadScript('/static/vendor/globe.gl.min.js');
   } catch (e) {
-    // fall back to CDN
-    await loadScript('https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js');
-    await loadScript('https://unpkg.com/globe.gl@2.32.4/dist/globe.gl.min.js');
+    // Fail closed (local-only vendor policy): a missing or integrity-failed
+    // local bundle must never be replaced by remote Internet JavaScript.
+    document.getElementById('flightsLoading').textContent =
+      'Globe libraries unavailable locally (integrity-pinned vendor bundles failed to load).';
+    return;
   }
   try {
     const countries = await (await fetch('/static/vendor/countries.geo.json')).json();
     globeCountries = countries;
   } catch (e) {
-    try {
-      globeCountries = await (await fetch('https://unpkg.com/globe.gl@2.32.4/example/datasets/ne_110m_admin_0_countries.geojson')).json();
-    } catch (e2) { globeCountries = null; }
+    // Fail closed: GeoJSON is local-only data; missing it degrades to
+    // globe-without-countries, it is never fetched from the Internet.
+    globeCountries = null;
   }
   if (typeof Globe === 'undefined') { document.getElementById('flightsLoading').textContent = 'Globe library unavailable (offline).'; return; }
   const el = document.getElementById('globeEl');
@@ -1295,8 +1300,6 @@ async function initFlights(){
     .showAtmosphere(true)
     .atmosphereColor('#00bfff')
     .atmosphereAltitude(0.18)
-    .globeImageUrl('//unpkg.com/three-globe/example/img/earth-night.jpg')
-    .bumpImageUrl('//unpkg.com/three-globe/example/img/earth-topology.png')
     .polygonsData(globeCountries ? globeCountries.features : [])
     .polygonCapColor(() => 'rgba(0,70,120,0.40)')
     .polygonSideColor(() => 'rgba(0,60,110,0.15)')
@@ -1319,6 +1322,15 @@ async function initFlights(){
     .pointsTransitionDuration(3500);
   globe.controls().autoRotate = true;
   globe.controls().autoRotateSpeed = 0.35;
+  // Textures are local-only (fail closed): applied only when a verified
+  // local copy exists under /static/vendor/img/, never fetched remotely.
+  Promise.all([
+    imgAvailable('/static/vendor/img/earth-night.jpg'),
+    imgAvailable('/static/vendor/img/earth-topology.png'),
+  ]).then(function (tex) {
+    if (tex[0]) globe.globeImageUrl('/static/vendor/img/earth-night.jpg');
+    if (tex[1]) globe.bumpImageUrl('/static/vendor/img/earth-topology.png');
+  });
   globeReady = true;
   document.getElementById('flightsLoading').style.display = 'none';
   setInterval(pollFlights, 20000);

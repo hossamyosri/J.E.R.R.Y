@@ -276,6 +276,25 @@ THEMES: dict[str, HoloTheme] = {
         glow_intensity=1.05,
         particle_density=0.65,
     ),
+    "mark_xxxix": HoloTheme(
+        name="mark_xxxix", label="MARK XXXIX",
+        core_style="mark_xxxix",
+        primary="#00d4ff", primary_dim="#007a99", primary_ghost="#00222e",
+        accent="#ff6b00", accent2="#ffcc00",
+        green="#00ff88", green_dim="#00aa55",
+        red="#ff3355", muted="#ff3366",
+        white="#d8f8ff",
+        bg="#00060a", dark="#000d14",
+        panel="#010d14", panel2="#010f18",
+        bar_bg="#011520",
+        glass_bg="#03080e",
+        border="#0d3347", border_b="#1a5c7a", border_a="#0f4060",
+        text="#8ffcff", text_dim="#3a8a9a", text_med="#5ab8cc",
+        glass_card="rgba(10,20,40,0.75)",
+        glass_border="rgba(0,212,255,0.25)",
+        glow_intensity=1.0,
+        particle_density=0.75,
+    ),
 }
 
 

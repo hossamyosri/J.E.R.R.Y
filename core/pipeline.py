@@ -222,7 +222,14 @@ class Pipeline:
         if self.sm.can_transition(State.THINKING):
             self.sm.transition(State.THINKING)
 
+        # Phase 16 instrumentation: classify (intent router) / execute stages.
+        # Every helper is a no-op unless a trace is open on this thread.
+        from core import perf as _perf
+        _perf.begin_stage("classify")
         routed = self.intent_router.route(text)
+        _perf.stage("classify")
+        if routed is not None:
+            _perf.label(str(routed.data.get("intent") or ""))
         if routed is not None and not routed.data.get("has_action", False):
             reply = routed.response
             logger.info(
@@ -237,6 +244,7 @@ class Pipeline:
             result = self.skills.handle(text, context)
 
             if result is not None and result.handled:
+                _perf.label(result.skill_name or "")
                 reply = result.response
                 logger.info(
                     "Skill handled input: %r -> %r",
@@ -250,7 +258,10 @@ class Pipeline:
                 # action dispatcher.  Fall back to the canned reply only when
                 # no executor is wired (degraded, e.g. headless tests).
                 action_id = str(routed.data.get("action") or "")
+                _perf.label(action_id or "unknown_intent")
+                _perf.begin_stage("execute")
                 note = self._dispatch_action(action_id, routed.data)
+                _perf.stage("execute")
                 if note:
                     reply = note
                     logger.info(
@@ -271,7 +282,10 @@ class Pipeline:
                     text[:80],
                     context={"source": "llm"},
                 )
+                _perf.label("llm_fallback")
+                _perf.begin_stage("llm")
                 reply = self._fallback_llm(text)
+                _perf.stage("llm")
 
         if self.sm.can_transition(State.LISTENING):
             self.sm.transition(State.LISTENING)

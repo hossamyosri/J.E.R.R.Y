@@ -17,3 +17,11 @@ build/
 dist/
 *.spec
 .env
+
+# ── TLS private key — key considered compromised; ignore pending approved
+#    R1a rotation/extraction (history purge is out of scope for now) ───────
+config/certs/jarvis.key
+
+# ── Personal memory — user data, local-only; never track or commit ───────
+data/long_term_memory.db
+memory/long_term.json

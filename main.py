@@ -122,6 +122,51 @@ CHUNK_SIZE          = 1024
 # Max time (s) to wait for the TaskGroup-cancel shutdown path before force-exiting.
 SHUTDOWN_HARD_TIMEOUT = 5.0
 
+# ── Reconnect policy (F12-2) ─────────────────────────────────────────────
+# Connect failures retry with an exponential backoff capped at RECONNECT_MAX_BACKOFF.
+# Retry tracking is cleared after any successful connection.  Repeated identical
+# NON-transient (terminal-looking) failures stop the auto-retry loop entirely,
+# while transient failures (net/timeout/server-overload classes) keep probing.
+RECONNECT_BASE_BACKOFF = 3.0
+RECONNECT_MAX_BACKOFF = 60.0
+RECONNECT_MAX_IDENTICAL_FAILURES = 10
+# Exit-check granularity while sleeping out a backoff wait, so a window close
+# or dashboard shutdown interrupts the wait within this many seconds.
+RECONNECT_POLL_INTERVAL = 0.25
+# Bounded wait (s) for the runner teardown after the GUI mainloop exits (F12-1):
+# JarvisLive cleanup completes before process exit, but the GUI thread is never
+# blocked indefinitely.
+TEARDOWN_JOIN_TIMEOUT = 10.0
+
+# Transient connect-failure classification (F12-2).  Type-based match covers
+# real network exceptions whose message may not name them; marker match covers
+# remote errors wrapped in plain exceptions (APIError bodies etc.).  This also
+# fixes the observed 3s-forever retry of TimeoutError instances whose message
+# string did not happen to contain the marker text.
+_TRANSIENT_CONNECT_TYPES = (TimeoutError, ConnectionError, OSError)
+_TRANSIENT_CONNECT_MARKERS = (
+    "TimeoutError", "timed out", "getaddrinfo", "CancelledError",
+    "ConnectionRefusedError", "ConnectionResetError", "OSError",
+    "Cannot connect", "UNAVAILABLE", "DEADLINE_EXCEEDED",
+    "RESOURCE_EXHAUSTED", "Internal error", "temporarily unavailable",
+    "overloaded", "reset by peer",
+)
+
+
+def _transient_connect_failure(exc: BaseException, err_str: str) -> bool:
+    """Classify a connect/session failure as transient (retryable) or terminal.
+
+    Auth failures (invalid API key) are handled before this check and never
+    reach it.  Exceptions not matching either rule below are treated as
+    terminal — after RECONNECT_MAX_IDENTICAL_FAILURES identical occurrences the
+    reconnect loop stops retrying.  The type-based rule is what keeps real
+    TimeoutError/OSError failures out of that class even when their message
+    string does not name the type (the Phase-12 3s-forever observation).
+    """
+    return isinstance(exc, _TRANSIENT_CONNECT_TYPES) or any(
+        marker in err_str for marker in _TRANSIENT_CONNECT_MARKERS
+    )
+
 # ── Logging setup (delegated to core.log_setup) ──────────────────────────
 
 
@@ -773,6 +818,8 @@ class JarvisLive:
         self._play_stop           = threading.Event()   # set on interrupt, cleared when a new response starts
         self._play_stream_holder: dict = {}             # raw playback stream, exposed for abort()
         self._local_player        = None                # active local TTSPlayer (barge-in target)
+        self._local_tts_player    = None                # cached TTSPlayer (reused across utterances)
+        self._tts_player_key      = None                # (engine, voice, speed) the cache was built from
         self._barge_in            = None                # core.voice.barge_in.BargeInDetector (config-gated)
         self._phone_active        = False   # True while phone mic is streaming; pauses PC mic
         self._pending_vision       = None    # (img_bytes, mime_type, question, angle) to inject after tool response
@@ -796,6 +843,12 @@ class JarvisLive:
         # ── Shutdown coordination ─────────────────────────────────────────
         self._exit_event = threading.Event()
         self._shutdown_watchdog_active = False   # True while the TaskGroup watchdog is running
+        self._summary_lock = threading.Lock()    # makes summary persistence exactly-once
+
+        # ── Reconnect retry tracking (F12-2) ─────────────────────────────
+        self._conn_backoff = RECONNECT_BASE_BACKOFF
+        self._conn_fail_signature: str | None = None   # signature of the previous failure
+        self._conn_fail_repeat = 0                     # consecutive identical failures
 
         # ── Multi-provider AI Router ─────────────────────────────────────
         self._router = init_router()
@@ -927,11 +980,40 @@ class JarvisLive:
         )
 
     def _make_remote_key(self):
-        """Called from Qt main thread when user presses Remote Control."""
+        """Called from Qt main thread when user presses Remote Control.
+
+        This button is the single explicit user action that may expose the
+        dashboard to the LAN: failing the fail-closed enable checks (set
+        password, HTTPS certs, bind test) keeps the listener on 127.0.0.1.
+        """
         if self._dashboard is None:
             self.ui.write_log(
                 "SYS: Dashboard unavailable. "
                 "Run: pip install fastapi \"uvicorn[standard]\" cryptography"
+            )
+            return None
+        try:
+            ok = self._dashboard.set_lan_access(True)
+        except Exception as e:
+            logger.warning("LAN enable attempt failed: %s", e)
+            ok = False
+        if not ok:
+            self.ui.write_log(
+                "SYS: Remote control enable refused — dashboard password must "
+                "be set and HTTPS certificates must exist (fail closed)."
+            )
+            return None
+        # If the dashboard was already running on loopback, enabling LAN starts
+        # a controlled listener rebind.  Never advertise a URL the listener
+        # cannot actually serve (fail closed): wait for the real bind to land.
+        if not self._dashboard.wait_bind(timeout=5.0):
+            try:
+                self._dashboard.set_lan_access(False)
+            except Exception:
+                pass
+            self.ui.write_log(
+                "SYS: Remote control could not be bound to the LAN interface — "
+                "dashboard stays on localhost (fail closed)."
             )
             return None
         key    = self._dashboard.new_key()
@@ -1117,6 +1199,24 @@ class JarvisLive:
             _timer = threading.Timer(SHUTDOWN_HARD_TIMEOUT, self._force_exit)
             _timer.daemon = True
             _timer.start()
+
+    def request_close_teardown(self) -> None:
+        """Graceful shutdown request from the HUD window-close path (F12-1).
+
+        Runs on the Qt GUI thread and never blocks it: no joins, no awaits, and
+        no force-exits (the ``main()`` close hook owns the bounded wait for the
+        runner thread).  Persists the session summary exactly once and sets
+        ``_exit_event`` so ``run()`` unwinds through its own teardown
+        ``finally`` (barge-in/wake stop, pipeline stop, LAN release), and
+        pending reconnect attempts are cancelled by ``_await_reconnect_delay``
+        and the session watchdog.  Safe to call repeatedly — the second and
+        later calls are no-ops while the summary lock guarantees the summary
+        (if one is due) is written exactly once.
+        """
+        if self._exit_event.is_set():
+            return
+        self._persist_session_summary()
+        self._exit_event.set()
 
     def set_speaking(self, value: bool):
         with self._speaking_lock:
@@ -1429,6 +1529,7 @@ class JarvisLive:
                 self.ui.set_state("SLEEPING")
 
     def _handle_local_transcript(self, text: str):
+        from core import perf as _perf          # Phase 16 latency instrumentation
         text = (text or "").strip()
         if not text:
             self.ui.write_log("SYS: Nothing heard.")
@@ -1444,22 +1545,40 @@ class JarvisLive:
         self.ui.write_log(f"You: {text}")
         self.history.add_user(text)
         self._last_user_input = text
+        _perf.begin("local_command")
         try:
             reply = self.pipeline.process_input(text)
         except Exception as e:
+            _perf.cancel()
             logger.exception("Local voice pipeline error")
             self.ui.write_log(f"ERR: {e}")
             return
         if reply and not self.ui.muted:
             self._speak_local(reply)
+        else:
+            _perf.finish()
 
     def _speak_local(self, text: str):
+        from core import perf as _perf
         from core.tts import create_tts_player
-        player = create_tts_player({
-            "tts_engine": self.config.tts_engine,
-            "tts_voice": self.config.tts_voice,
-            "tts_speed": self.config.tts_speed,
-        })
+        player = self._local_tts_player
+        if player is None or self._tts_player_key != (
+            self.config.tts_engine, self.config.tts_voice,
+            float(self.config.tts_speed),
+        ):
+            # Rebuild the engine only when the TTS settings changed; reusing a
+            # warm player avoids re-initialising Ollama/Kokoro-class engines
+            # (model load + JIT warmup) on every single utterance.
+            player = create_tts_player({
+                "tts_engine": self.config.tts_engine,
+                "tts_voice": self.config.tts_voice,
+                "tts_speed": self.config.tts_speed,
+            })
+            self._local_tts_player = player
+            self._tts_player_key = (
+                self.config.tts_engine, self.config.tts_voice,
+                float(self.config.tts_speed),
+            )
         self.ui.write_log(f"{self._asst_name}: {text}")
         if self.pipeline.sm.can_transition(State.SPEAKING):
             self.pipeline.sm.transition(State.SPEAKING)
@@ -1467,16 +1586,19 @@ class JarvisLive:
         if self._barge_in is not None:
             self._barge_in.set_enabled(True)
         self._local_player = player
+        _perf.begin_stage("tts")
         try:
             player.speak(text)
         except Exception as e:
             logger.error("Local TTS failed: %s", e)
             self.ui.write_log(f"ERR: TTS failed — {e}")
         finally:
+            _perf.stage("tts")
             if self._local_player is player:
                 self._local_player = None
             if self._barge_in is not None:
                 self._barge_in.set_enabled(False)
+            _perf.finish()
 
     def _get_local_stt_engine(self):
         """Lazily build the local STT engine (Whisper/Vosk) — loaded only
@@ -1578,6 +1700,35 @@ class JarvisLive:
                 "ts": datetime.now().isoformat(),
             }))
 
+        # Consequential-action authorization (central policy, §4 grid):
+        # delete/overwrite/external/system/driving actions need explicit user
+        # confirmation at the HUD; LLM text or STT alone can never authorize.
+        from core import perf as _perf          # Phase 16 latency instrumentation
+        from core.action_guard import ActionDenied, authorize as _authorize
+        _perf.begin(name)
+        _perf.begin_stage("guard")
+        try:
+            _authorize(
+                name, args,
+                confirmer=lambda _rid, title, detail: (
+                    getattr(self.ui.request_confirmation(title, detail),
+                            "answer", None) is True
+                ),
+            )
+        except ActionDenied as denied:
+            _perf.stage("guard")
+            _perf.finish("denied")
+            logger.warning("Guard denied %s: %s", name, denied)
+            self.ui.write_log(f"SYS: blocked {name} — {denied}")
+            if not self.ui.muted:
+                self.ui.set_state("LISTENING")
+                self.pipeline.sm.transition(State.LISTENING)
+            return types.FunctionResponse(
+                id=fc.id, name=name,
+                response={"result": "Action not performed — cancelled by safety policy."}
+            )
+        _perf.stage("guard")
+
         if name == "save_memory":
             category = args.get("category", "notes")
             key      = args.get("key", "")
@@ -1599,6 +1750,7 @@ class JarvisLive:
         loop   = asyncio.get_event_loop()
         result = "Done."
 
+        _perf.begin_stage("execute")
         try:
             if name == "open_app":
                 r = await loop.run_in_executor(None, lambda: open_app(parameters=args, response=None, player=self.ui))
@@ -1767,6 +1919,7 @@ class JarvisLive:
             traceback.print_exc()
             self.speak_error(name, e)
             self.pipeline.sm.transition(State.ERROR)
+        _perf.stage("execute")
 
         if not self.ui.muted:
             self.ui.set_state("LISTENING")
@@ -1786,6 +1939,7 @@ class JarvisLive:
                 "result": result_str[:200],
                 "ts": datetime.now().isoformat(),
             }))
+        _perf.finish()
         return types.FunctionResponse(
             id=fc.id, name=name,
             response={"result": result}
@@ -2058,13 +2212,18 @@ class JarvisLive:
     def _persist_session_summary(self) -> None:
         """Synchronously write the accumulated session summary (thread-safe).
 
-        Shared by the reconnect teardown (``_save_session_summary``) and the
-        shutdown path (``_request_shutdown``).
+        Shared by the reconnect teardown (``_save_session_summary``), the
+        shutdown path (``_request_shutdown``) and the window-close path
+        (``request_close_teardown``).  The lock makes persistence
+        exactly-once: concurrent callers can never both observe a non-empty
+        ``_session_log``, so a close racing a voice shutdown (F12-1) cannot
+        produce duplicate summary entries.
         """
-        log = self._session_log
-        if len(log) < 3:
-            return
-        self._session_log = []
+        with self._summary_lock:
+            log = self._session_log
+            if len(log) < 3:
+                return
+            self._session_log = []
         convo = "\n".join(log[-40:])
         if convo:
             save_session_summary(convo[:500], "en")
@@ -2073,6 +2232,45 @@ class JarvisLive:
         if self._exit_event.is_set():
             return
         self._persist_session_summary()
+
+    def _reset_reconnect_state(self) -> None:
+        """Clear reconnect retry tracking after a successful connection (F12-2)."""
+        self._conn_backoff = RECONNECT_BASE_BACKOFF
+        self._conn_fail_signature = None
+        self._conn_fail_repeat = 0
+
+    def _shutdown_live_subsystems(self) -> None:
+        """Best-effort teardown for ``run()``'s exit path — never raises.
+
+        A failure in one cleanup step (e.g. a barge-in stream already closed
+        by the audio layer) must not skip the remaining steps nor crash the
+        runner thread that the window-close join is waiting on (F12-1).
+        """
+        if self._barge_in is not None:
+            try:
+                self._barge_in.stop()
+            except Exception:
+                logger.exception("Teardown: barge-in stop failed")
+        try:
+            self.set_speaking(False)
+        except Exception:
+            logger.exception("Teardown: set_speaking(False) failed")
+        if self._wake_listener is not None:
+            try:
+                self._wake_listener.stop()
+            except Exception:
+                logger.exception("Teardown: wake-word listener stop failed")
+        try:
+            self.pipeline.stop()
+        except Exception:
+            logger.exception("Teardown: pipeline stop failed")
+        if self._dashboard is not None:
+            try:
+                self._dashboard.set_lan_access(False)
+            except Exception:
+                pass
+        for t in self._orphan_tasks:
+            t.cancel()
 
     def _force_exit(self) -> None:
         """Last-resort hard shutdown: os._exit(0) from this daemon timer thread.
@@ -2273,6 +2471,11 @@ class JarvisLive:
         ``False`` when a shutdown was requested either before the wait or while
         sleeping — the caller must break out of the reconnect loop then.
 
+        The wait sleeps in small slices (``RECONNECT_POLL_INTERVAL``) so a
+        window close or dashboard shutdown request interrupts a pending
+        reconnect within poll-interval time instead of after the full backoff
+        (F12-2/F12-1), while preserving short sleeps entirely.
+
         A dropped Gemini Live session is not always our fault: transient
         server-side errors (e.g. ``google.genai.errors.APIError`` code 1011,
         "Internal error encountered.") arrive mid-conversation and are
@@ -2285,12 +2488,16 @@ class JarvisLive:
             return False
         if last_error:
             logger.info(
-                "Reconnecting in %ds... (previous session error: %s)",
+                "Reconnecting in %gs... (previous session error: %s)",
                 delay, last_error,
             )
         else:
-            logger.info("Reconnecting in %ds...", delay)
-        await asyncio.sleep(delay)
+            logger.info("Reconnecting in %gs...", delay)
+        remaining = max(float(delay), 0.0)
+        while not self._exit_event.is_set() and remaining > 0:
+            step = min(RECONNECT_POLL_INTERVAL, remaining)
+            await asyncio.sleep(step)
+            remaining -= step
         # Shutdown may have been requested while we were waiting — do not
         # start a new connection attempt now.
         if self._exit_event.is_set():
@@ -2381,6 +2588,10 @@ class JarvisLive:
                         self._interrupted          = False
 
                         logger.info("Connected.")
+                        # F12-2: a successful connection resets the retry
+                        # state, so the next failure restarts from the base
+                        # backoff instead of inheriting stale escalation.
+                        self._reset_reconnect_state()
                         self.ui.set_state("LISTENING")
                         self.pipeline.sm.transition(State.LISTENING)
                         self.ui.write_log("SYS: AI assistant online.")
@@ -2466,34 +2677,70 @@ class JarvisLive:
                         break
                     err_str = str(e)
                     last_error = f"{type(e).__name__}: {err_str}"
-                    logger.error("Error (%s): %s", type(e).__name__, e)
-                    traceback.print_exc()
+
+                    # ── F12-2: identical-failure tracking + transient/terminal split ──
+                    if last_error == self._conn_fail_signature:
+                        self._conn_fail_repeat += 1
+                    else:
+                        self._conn_fail_signature = last_error
+                        self._conn_fail_repeat = 1
+                    repeat = self._conn_fail_repeat
+                    transient = _transient_connect_failure(e, err_str)
+
                     self.pipeline.sm.transition(State.ERROR)
 
                     if "API key not valid" in err_str or "1007" in err_str:
+                        self._reset_reconnect_state()
                         self.ui.write_log("ERR: API key invalid -- please re-enter your key.")
                         self.ui.set_state("SLEEPING")
                         self.pipeline.sm.transition(State.SLEEP)
                         self.ui.prompt_reconfig()
-                        while not self.ui._win._ready:
+                        while not self.ui._win._ready and not self._exit_event.is_set():
                             await asyncio.sleep(1)
                         logger.info("New API key saved -- reconnecting...")
-                        _conn_backoff = 3
                         continue
 
-                    is_net_err = any(k in err_str for k in (
-                        "TimeoutError", "timed out", "getaddrinfo", "CancelledError",
-                        "ConnectionRefusedError", "OSError", "Cannot connect",
-                    ))
-                    if is_net_err:
-                        _conn_backoff = min(getattr(self, "_conn_backoff", 3) * 2, 60)
-                        self._conn_backoff = _conn_backoff
-                        self.ui.write_log(
-                            f"NET: Connection failed -- retrying in {_conn_backoff}s. "
-                            "(VPN may be required)"
-                        )
+                    if repeat == 1:
+                        # First (or first-in-a-series of *different*) failure:
+                        # full diagnostics.  Repeats are demoted to concise
+                        # lines — a persistent failure printed a full traceback
+                        # every 3s forever before (F12-2).
+                        logger.error("Error (%s): %s", type(e).__name__, e)
+                        traceback.print_exc()
+                        self._conn_backoff = RECONNECT_BASE_BACKOFF
                     else:
-                        self._conn_backoff = 3
+                        self._conn_backoff = min(
+                            self._conn_backoff * 2, RECONNECT_MAX_BACKOFF
+                        )
+                        logger.error(
+                            "Connect failed again (identical failure #%d, "
+                            "transient=%s, retrying in %gs) -- traceback "
+                            "suppressed for the repeated identical error: %s",
+                            repeat, transient, self._conn_backoff, last_error,
+                        )
+
+                    if transient:
+                        self.ui.write_log(
+                            f"NET: Connection failed -- retrying in "
+                            f"{self._conn_backoff:g}s. (VPN may be required)"
+                        )
+                    elif repeat >= RECONNECT_MAX_IDENTICAL_FAILURES:
+                        # Terminal-looking error that kept failing identically:
+                        # stop the auto-retry loop (original bug: 3s retry
+                        # forever).  Persist any pending summary synchronously
+                        # so the exit below cannot drop it, then let the loop
+                        # unwind through the normal teardown.
+                        logger.error(
+                            "Reconnect abandoned after %d identical "
+                            "non-transient failures: %s",
+                            repeat, last_error,
+                        )
+                        self.ui.write_log(
+                            "ERR: Persistent connection failure -- stopped "
+                            "reconnecting. Please restart JARVIS."
+                        )
+                        self._persist_session_summary()
+                        break
                 finally:
                     self.session = None
                     if len(self._session_log) >= 3:
@@ -2514,14 +2761,11 @@ class JarvisLive:
                 if not await self._await_reconnect_delay(delay, last_error):
                     break
         finally:
-            if self._barge_in is not None:
-                self._barge_in.stop()
-            self.set_speaking(False)
-            if self._wake_listener is not None:
-                self._wake_listener.stop()
-            self.pipeline.stop()
-            for t in self._orphan_tasks:
-                t.cancel()
+            # F12-1: the documented teardown (barge-in/wake stop, pipeline
+            # stop, LAN release, orphan-task cancellation) runs exactly once,
+            # for every exit path — shutdown tool, voice/dashboard request,
+            # terminal reconnect parking and the window-close request.
+            self._shutdown_live_subsystems()
             logger.info("JarvisLive shut down.")
 
 def main():
@@ -2537,10 +2781,37 @@ def main():
     ui = JarvisUI("face.png")
 
     _exit_signal = threading.Event()
+    _live_runner: dict[str, object] = {"instance": None, "thread": None}
+
+    def _on_window_close():
+        # Documented graceful-close path (F12-1): keeps the legacy Qt mainloop
+        # quit AND runs the JarvisLive teardown.  The live instance persists
+        # its own session summary once and sets its exit event, letting the
+        # runner thread unwind run() through the documented cleanup.  Safe
+        # before the runner object exists (its fields are pre-initialized) and
+        # on repeated close events (the teardown request is idempotent).
+        _exit_signal.set()
+        _live = _live_runner.get("instance")
+        if _live is not None:
+            _live.request_close_teardown()
+
+    ui.on_close = _on_window_close
+
+    from PyQt6.QtCore import QTimer
+    _timer = QTimer()
+    _timer.timeout.connect(lambda: ui.root.quit() if _exit_signal.is_set() else None)
+    _timer.start(200)
 
     def runner():
-        ui.wait_for_api_key()
+        # Same contract as ui.wait_for_api_key(), plus an abort when the
+        # window was closed while the API-key overlay was still up — the
+        # bounded teardown join below must not stall on this wait.
+        while not ui._win._ready and not _exit_signal.is_set():
+            time.sleep(0.1)
+        if _exit_signal.is_set():
+            return
         jarvis = JarvisLive(ui, startup_health=startup_health)
+        _live_runner["instance"] = jarvis
         if jarvis.startup_blocked:
             logger.error("Critical startup failure — main loop not started.")
             _exit_signal.wait()
@@ -2552,22 +2823,30 @@ def main():
         finally:
             _exit_signal.set()
 
-    thread = threading.Thread(target=runner, daemon=True)
+    thread = threading.Thread(target=runner, daemon=True, name="jarvis-live")
+    _live_runner["thread"] = thread
     thread.start()
-
-    ui.on_close = lambda: _exit_signal.set()
-
-    from PyQt6.QtCore import QTimer
-    _timer = QTimer()
-    _timer.timeout.connect(lambda: ui.root.quit() if _exit_signal.is_set() else None)
-    _timer.start(200)
 
     try:
         ui.root.mainloop()
     except KeyboardInterrupt:
         logger.info("Ctrl+C received — exiting.")
-        _exit_signal.set()
+        _on_window_close()
         ui.root.quit()
+
+    # F12-1: give the runner a bounded chance to finish the JarvisLive
+    # teardown (summary persistence, pipeline/barge-in/LAN cleanup) after the
+    # mainloop is gone; the wait is capped so the GUI thread is never blocked
+    # indefinitely.  If it stalls, the process exits normally (daemon thread)
+    # — never a forced termination here.
+    runner_thread = _live_runner.get("thread")
+    if runner_thread is not None and runner_thread.is_alive():
+        runner_thread.join(timeout=TEARDOWN_JOIN_TIMEOUT)
+        if runner_thread.is_alive():
+            logger.warning(
+                "Teardown did not finish within %.1fs after close -- exiting anyway.",
+                TEARDOWN_JOIN_TIMEOUT,
+            )
 
 if __name__ == "__main__":
     main()

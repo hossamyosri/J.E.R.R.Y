@@ -27,8 +27,8 @@ sleep_timeout: 120
 stt_engine: whisper
 stt_language: en
 stt_model: base
-theme: cyber_amber
-tts_engine: edgetts
+theme: global_track
+tts_engine: elevenlabs
 tts_speed: 1.0
 tts_voice: en-US-GuyNeural
 tts_volume: 1.0

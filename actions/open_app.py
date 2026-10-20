@@ -82,6 +82,12 @@ def _normalize(raw: str) -> str:
     return raw  
 
 def _launch_windows(app_name: str) -> bool:
+    # NOTE (Phase 16 latency fix): the fixed time.sleep() calls that used to
+    # follow every launch attempt were pure dead time on the command thread —
+    # subprocess.Popen() is fire-and-forget, so waiting after the launch only
+    # delayed the spoken reply ("open X" used to take ~1.5-2.5s extra). The
+    # sleeps that remain below are the keystroke-pacing pauses of the
+    # Start-menu fallback, which are functionally required.
 
     if shutil.which(app_name) or shutil.which(app_name.split(".")[0]):
         try:
@@ -91,7 +97,6 @@ def _launch_windows(app_name: str) -> bool:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-            time.sleep(1.5)
             return True
         except Exception as e:
             logger.error("open_app subprocess failed: %s", e)
@@ -99,7 +104,6 @@ def _launch_windows(app_name: str) -> bool:
     if ":" in app_name:
         try:
             subprocess.Popen(f"start {app_name}", shell=True)
-            time.sleep(1.0)
             return True
         except Exception:
             pass
@@ -112,7 +116,7 @@ def _launch_windows(app_name: str) -> bool:
         pyautogui.write(app_name, interval=0.05)
         time.sleep(0.9)
         pyautogui.press("enter")
-        time.sleep(2.5)
+        time.sleep(0.2)
         return True
     except Exception as e:
         logger.error("open_app Start Menu search failed: %s", e)

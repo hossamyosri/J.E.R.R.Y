@@ -37,8 +37,9 @@ from PyQt6.QtGui import (
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFrame,
     QGraphicsOpacityEffect, QHBoxLayout, QLabel, QLineEdit, QListWidget,
-    QMainWindow, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSlider,
-    QSpinBox, QSplitter, QStackedWidget, QTextEdit, QVBoxLayout, QWidget,
+    QMainWindow, QMessageBox, QProgressBar, QPushButton, QScrollArea,
+    QSizePolicy, QSlider, QSpinBox, QSplitter, QStackedWidget, QTextEdit,
+    QVBoxLayout, QWidget,
 )
 
 def _base_dir() -> Path:
@@ -1050,6 +1051,8 @@ class HudCanvas(QWidget):
             self._draw_core_hex_swarm(p, cx, cy, fw)
         elif style == "waveform_orb":
             self._draw_core_waveform_orb(p, cx, cy, fw)
+        elif style == "mark_xxxix":
+            self._draw_core_mark_xxxix(p, cx, cy, fw)
         else:
             self._draw_core_particle_sphere(p, cx, cy, fw)
 
@@ -1330,6 +1333,144 @@ class HudCanvas(QWidget):
             gcol = qcol(gcol_hex, ga2)
             grad2 = QRadialGradient(cx, cy, g_r)
             grad2.setColorAt(0, qcol(GOLD_ACC, ga2) if not is_muted else qcol(MUTE_ACC, ga2))
+            grad2.setColorAt(0.5, gcol)
+            grad2.setColorAt(1, qcol(gcol.name(), 0))
+            p.setBrush(QBrush(grad2))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.drawEllipse(QRectF(cx - g_r, cy - g_r, g_r * 2, g_r * 2))
+            p.drawPixmap(int(cx - fsz / 2), int(cy - fsz / 2), scaled)
+
+    # ─────────────────────────────────────────────────────────────────────────
+    def _draw_core_mark_xxxix(self, p: QPainter, cx: float, cy: float, fw: float):
+        """J.A.R.V.I.S MARK XXXIX — concentric pulse rings, triple rotating
+        arc-loops, dual anti-rotating scanners, 36 radial degree ticks, and a
+        crosshair core. Colour follows the warm shimmer and the muted palette."""
+        glow = self._core_glow
+        raw   = math.sin(self._breath) * 0.5 + 0.5
+        breath_val = smoothstep(raw)
+        is_muted = self.muted
+        amp = self._amp_smooth
+        breathe_scale = 0.90 + breath_val * 0.10 + amp * 0.10
+        warm_mix = breath_val * (0.55 if self.speaking else 0.15)
+
+        MUTE_PRI, MUTE_ACC, MUTE_DIM = "#6688aa", "#aaccee", "#446688"
+        PRI = C.PRI if not is_muted else MUTE_PRI
+        ACC = C.ACC if not is_muted else MUTE_ACC
+        DIM = C.PRI_DIM if not is_muted else MUTE_DIM
+        WHI = C.WHITE if not is_muted else MUTE_ACC
+        GHO = C.PRI_GHO if not is_muted else "#112233"
+
+        def _warm(h1, h2, a):
+            return qmix(h1, h2, warm_mix, a)
+
+        R = fw * 0.33 * breathe_scale
+
+        # ── 1) Outer volumetric halo (concentric ghost circles) ──────────────
+        layers = 10 if self.speaking else 7
+        for i in range(layers):
+            fade = 1.0 - i / layers
+            rr = R * (1.0 + i * 0.10)
+            a = max(0, min(255, int(glow * 90 * fade * fade)))
+            if a < 3:
+                continue
+            col = _warm(PRI, GHO, a)
+            p.setPen(QPen(col, 1.0))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(QRectF(cx - rr, cy - rr, rr * 2, rr * 2))
+
+        # ── 2) Three expanding pulse rings ───────────────────────────────────
+        for pw in list(self._pulses):
+            pr = pw["radius"] * breathe_scale
+            pa = max(1, min(255, int(pw["alpha"] * (0.3 + glow * 0.7) * 300)))
+            if pa > 3:
+                pcol = qcol(PRI, pa)
+                p.setPen(QPen(pcol, 1.6))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawEllipse(QRectF(cx - pr, cy - pr, pr * 2, pr * 2))
+
+        # ── 3) Rotating arcs (two) ───────────────────────────────────────────
+        spd = self._ring_rot
+        arc_sets = [
+            (R * 0.88, 2.4 if self.speaking else 1.6, 118),   # outer orbit
+            (R * 0.72, 1.8 if self.speaking else 1.2, 86),   # mid orbit
+            (R * 0.58, 1.2 if self.speaking else 0.9, 60),   # inner orbit
+        ]
+        for k, (rr, lw, span) in enumerate(arc_sets):
+            a0 = math.radians(spd / (1 + 0.35 * k) + k * 90)  # staggered phase
+            arc_a = max(1, min(255, int((0.35 + glow * 0.5) * 255)))
+            col = _warm(PRI, ACC, arc_a)
+            p.setPen(QPen(col, lw))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawArc(QRectF(cx - rr, cy - rr, rr * 2, rr * 2),
+                      int(-math.degrees(a0) * 16), int(-span * 16))
+
+        # ── 4) Dual anti-rotating scanners ───────────────────────────────────
+        scan_r = R * 0.90
+        for sign in (1, -1):
+            sa = self._scan_angle * sign
+            a0 = sa
+            a1 = sa + 0.09 * sign
+            path = QPainterPath()
+            path.moveTo(cx, cy)
+            path.arcTo(QRectF(cx - scan_r, cy - scan_r, scan_r * 2, scan_r * 2),
+                       math.degrees(-a0), math.degrees((a1 - a0)))
+            path.closeSubpath()
+            beam_col = qcol(ACC, max(1, min(255, int((0.2 + glow * 0.8) * 70))))
+            p.setBrush(QBrush(beam_col))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.drawPath(path)
+            # scan line + endpoint
+            sl_x = cx + scan_r * math.cos(sa)
+            sl_y = cy + scan_r * math.sin(sa)
+            sla = max(1, min(255, int((0.2 + glow * 0.8) * 80)))
+            p.setPen(QPen(qcol(WHI, sla), 1.4))
+            p.drawLine(QPointF(cx, cy), QPointF(sl_x, sl_y))
+            ep_a = max(1, min(255, int((0.3 + glow * 0.7) * 255)))
+            p.setBrush(QBrush(qcol(WHI, ep_a)))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.drawEllipse(QPointF(sl_x, sl_y), 2.6, 2.6)
+
+        # ── 5) 36 radial degree ticks ────────────────────────────────────────
+        tick_r0 = R * 0.95
+        tick_r1 = R * 1.02
+        tick_a = max(1, min(255, int((0.3 + glow * 0.5) * 255)))
+        p.setPen(QPen(qcol(DIM, tick_a), 1.0))
+        for i in range(36):
+            a = math.radians(i * 10 + self._dash_rot * 0.2)
+            x0 = cx + tick_r0 * math.cos(a)
+            y0 = cy + tick_r0 * math.sin(a)
+            x1 = cx + tick_r1 * math.cos(a)
+            y1 = cy + tick_r1 * math.sin(a)
+            p.drawLine(QPointF(x0, y0), QPointF(x1, y1))
+
+        # ── 6) Crosshair core ────────────────────────────────────────────────
+        ch_r = R * 0.18
+        ch_a = max(1, min(255, int((0.3 + glow * 0.5) * 255)))
+        p.setPen(QPen(qcol(PRI, ch_a), 1.0))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        for th in (0, math.pi / 2):
+            p.drawLine(QPointF(cx + ch_r * math.cos(th), cy + ch_r * math.sin(th)),
+                       QPointF(cx + ch_r * math.cos(th + math.pi), cy + ch_r * math.sin(th + math.pi)))
+            p.drawLine(QPointF(cx + ch_r * math.cos(th + math.pi / 2), cy + ch_r * math.sin(th + math.pi / 2)),
+                       QPointF(cx + ch_r * math.cos(th + math.pi / 2 + math.pi), cy + ch_r * math.sin(th + math.pi / 2 + math.pi)))
+
+        # ── 7) Shared zero-point center core (heartbeat) ───────────────────
+        self._draw_center_core(p, cx, cy, R * 0.12)
+
+        # ── 8) Face overlay ──────────────────────────────────────────────────
+        if self._face_has and self._face_px:
+            fsz = int(fw * 0.18)
+            fsz = max(16, min(fsz, int(fw * 0.24)))
+            scaled = self._face_px.scaled(
+                fsz, fsz,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            g_r = fsz * 0.7
+            ga2 = max(1, min(255, int((0.2 + glow * 0.8) * 120)))
+            gcol = qcol(PRI, ga2)
+            grad2 = QRadialGradient(cx, cy, g_r)
+            grad2.setColorAt(0, qcol(ACC, ga2))
             grad2.setColorAt(0.5, gcol)
             grad2.setColorAt(1, qcol(gcol.name(), 0))
             p.setBrush(QBrush(grad2))
@@ -2979,6 +3120,17 @@ class _ThemeDot(QPushButton):
                         path.lineTo(x, y)
                 path.closeSubpath()
                 p.drawPath(path)
+        elif style == "mark_xxxix":
+            # concentric rings + three radial spokes + scan arc (MARK XXX) 
+            p.setPen(QPen(ic, 1.0))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            for rr in (5.6, 3.6, 1.8):
+                p.drawEllipse(QRectF(cx - rr, cy - rr, rr * 2, rr * 2))
+            for i in range(3):
+                a = math.pi * i / 3.0 + 0.9
+                p.drawLine(QPointF(cx, cy),
+                           QPointF(cx + 6.5 * math.cos(a), cy + 6.5 * math.sin(a)))
+            p.drawArc(QRectF(cx - 6.5, cy - 6.5, 13, 13), 20 * 16, 120 * 16)
         else:
             # synaptic_bloom: branching lines
             p.setPen(QPen(ic, 1.3))
@@ -4600,6 +4752,7 @@ class MainWindow(QMainWindow):
     _vm_note_sig   = pyqtSignal(str)           # thread-safe: virtual-mouse log note
     _vm_hover_sig  = pyqtSignal(object)        # thread-safe: hovered virtual key
     _vm_enable_sig = pyqtSignal(bool)          # thread-safe: enable/disable the virtual-mouse feature
+    _confirm_sig   = pyqtSignal(str, str, object)  # thread-safe: consequential-action confirmation prompt (request payload-bound)
 
     def __init__(self, face_path: str):
         super().__init__()
@@ -4770,6 +4923,7 @@ class MainWindow(QMainWindow):
         self._gesture_flash_sig.connect(self._on_gesture_flash)
         self._toggle_mute_sig.connect(self._toggle_mute)
         self._view_cycle_sig.connect(self._cycle_hud_view)
+        self._confirm_sig.connect(self._show_confirm_req)
         self._cam_stop = threading.Event()
 
         # Camera preview overlay (child of central widget, positioned in resizeEvent)
@@ -4950,7 +5104,7 @@ class MainWindow(QMainWindow):
             "particle_sphere", "digital_globe", "neural_burst", "synaptic_bloom",
             "orbital_rings", "wireframe_lattice", "pulse_grid", "global_track",
             "aurora_veil", "starfield_vortex", "leaf_bloom", "silk_ribbon",
-            "hex_swarm", "waveform_orb",
+            "hex_swarm", "waveform_orb", "mark_xxxix",
         ]
         current = getattr(C, "CORE_STYLE", "particle_sphere")
         try:
@@ -4961,6 +5115,30 @@ class MainWindow(QMainWindow):
         setattr(C, "CORE_STYLE", nxt)
         self.hud.update()
         self._log.append_log(f"SYS: HUD view → {nxt}")
+
+    def _show_confirm_req(self, title: str, text: str, state):
+        """Slot (main thread): consequential-action confirmation dialog.
+
+        ``state`` is a request-specific ``ConfirmationRequest``; the answer is
+        written into THAT object only — never into shared state — so
+        concurrent confirmations cannot consume each other's responses.
+        Defaults to No on dialog kill/ESC/error — fail closed."""
+        try:
+            choice = QMessageBox.question(
+                self,
+                title[:80] or "Confirm action",
+                text[:600] or "Proceed?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            state.answer = (choice == QMessageBox.StandardButton.Yes)
+        except Exception:
+            state.answer = False
+        finally:
+            try:
+                state.event.set()
+            except Exception:
+                pass
 
     def _start_gesture_camera(self, reason: str = "button", switch_view: bool = True) -> bool:
         """Start the gesture/camera pipeline (idempotent). Returns True if the
@@ -7031,6 +7209,26 @@ class JarvisUI:
 
     def write_log(self, text: str):
         self._win._log_sig.emit(text)
+
+    def request_confirmation(self, title: str, text: str, timeout: float = 45.0):
+        """Thread-safe consequential-action confirmation (main-thread modal).
+
+        Each call creates its own ``ConfirmationRequest`` (payload-bound to the
+        emitted signal), so concurrent confirmations cannot consume each
+        other's responses. Timeout / window closed / ESC / any error →
+        unanswered → fail closed. Returns the ``ConfirmationRequest`` object;
+        ``.answer`` may be ``None`` (no answer) — treat None as No.
+        """
+        from core.action_guard import ConfirmationRequest
+        state = ConfirmationRequest()
+        try:
+            self._win._confirm_sig.emit(title[:80], text[:600], state)
+        except Exception:
+            state.answer = False
+            state.event.set()
+            return state
+        state.event.wait(timeout=timeout)
+        return state
 
     def wait_for_api_key(self):
         while not self._win._ready:

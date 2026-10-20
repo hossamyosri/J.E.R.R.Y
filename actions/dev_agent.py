@@ -237,9 +237,27 @@ Code for {file_path}:"""
             raise RateLimitError(str(e))
         raise
 
-def _install_dependencies(dependencies: list[str], project_dir: Path) -> str:
+def _install_dependencies(dependencies: list[str], project_dir: Path,
+                          allow: bool = False) -> str:
+    """Install LLM-suggested third-party packages.
+
+    Explicit-only by policy (audit F4): implicit installs from the speech/LLM
+    path were removed. Packages install only when the *user* explicitly set
+    ``install_packages=yes`` in the dev_agent parameters (or the trusted
+    environment override ``MARKL_DEV_DEPENDENCIES=1`` is present). Otherwise
+    the suggested packages are reported so the user can install manually.
+    """
     if not dependencies:
         return "No external dependencies."
+
+    import os as _os
+    if not (allow or _os.environ.get("MARKL_DEV_DEPENDENCIES", "").strip() == "1"):
+        logger.info(
+            "Skipping implicit pip install (policy: explicit-only); "
+            "suggested packages: %s", ", ".join(dependencies)
+        )
+        return ("I skipped installing packages automatically. Ask your "
+                "administrator to install: " + ", ".join(dependencies))
 
     to_install = []
     for dep in dependencies:
@@ -326,8 +344,25 @@ def _run_project(run_command: str, project_dir: Path, timeout: int = 30) -> str:
     except Exception as e:
         return f"Run error: {e}"
 
-def _try_auto_install(error_output: str, project_dir: Path) -> bool:
-    """ModuleNotFoundError varsa eksik paketi otomatik kurmaya çalışır."""
+def _try_auto_install(error_output: str, project_dir: Path,
+                      allow: bool = False) -> bool:
+    """Install a missing module detected in runtime error output.
+
+    Explicit-only by policy (audit MED-6): a ``No module named`` error in
+    run output must NEVER trigger pip by itself.  Installation is allowed
+    only through the same explicit opt-in gate as ``_install_dependencies``:
+    ``install_packages=yes`` in the tool parameters (or the trusted
+    environment override ``MARKL_DEV_DEPENDENCIES=1``).  Otherwise the error
+    is left for the LLM fix loop / the user to resolve.
+    """
+    import os as _os
+    if not (allow or _os.environ.get("MARKL_DEV_DEPENDENCIES", "").strip() == "1"):
+        logger.info(
+            "Skipping auto-install on dependency error (policy: explicit-only); "
+            "output: %.150s", error_output
+        )
+        return False
+
     pattern = re.compile(
         r"No module named ['\"]([a-zA-Z0-9_\-\.]+)['\"]", re.IGNORECASE
     )
@@ -444,6 +479,7 @@ def _build_project(
     timeout: int,
     speak=None,
     player=None,
+    allow_install: bool = False,
 ) -> str:
 
     def log(msg: str):
@@ -517,7 +553,7 @@ def _build_project(
         return msg
 
     if dependencies:
-        install_result = _install_dependencies(dependencies, project_dir)
+        install_result = _install_dependencies(dependencies, project_dir, allow=allow_install)
         log(install_result)
 
     _open_vscode(project_dir)
@@ -544,7 +580,11 @@ def _build_project(
 
         error_type = _classify_error(last_output)
         if error_type == "dependency_error" and auto_installs < 3:
-            installed = _try_auto_install(last_output, project_dir)
+            # Explicit-only (audit MED-6): auto-install runs only with the
+            # same user opt-in as _install_dependencies.
+            installed = _try_auto_install(
+                last_output, project_dir, allow=allow_install
+            )
             if installed:
                 auto_installs += 1
                 log("Missing dependency installed, retrying...")
@@ -591,6 +631,10 @@ def dev_agent(
     language     = p.get("language", "python").strip()
     project_name = p.get("project_name", "").strip()
     timeout      = int(p.get("timeout", 30))
+    # Package installation is explicit-only: the user must include
+    # install_packages=yes in this tool call (factories into the
+    # parameters the LLM cannot set silently).
+    allow_install = str(p.get("install_packages", "")).strip().lower() in ("yes", "true", "1")
 
     if not description:
         return "Please describe the project you want me to build, sir."
@@ -602,4 +646,5 @@ def dev_agent(
         timeout      = timeout,
         speak        = speak,
         player       = player,
+        allow_install= allow_install,
     )

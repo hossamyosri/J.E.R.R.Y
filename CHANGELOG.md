@@ -5,6 +5,56 @@
 
 ---
 
+## v52.1.0
+
+**Date:** 2026-10-20  
+**Author:** AI (Phases 9-16 — security hardening & command-latency release)
+
+### Summary
+
+Security hardening and command-responsibility release. Phases 9-15 hardened security and lifecycle behaviour (dashboard localhost scoping, LAN opt-in/fail-closed, ActionGuard path security, confirmation race fix, reconnect backoff/teardown, remote-CDN removal, dev-agent gate, stale-artifact cleanup, sensitive-file untracking). Phase 16 diagnosed and removed the dominant command-execution latency source (blocking sleeps after fire-and-forget app launches), added monotonic `COMMAND_LATENCY` instrumentation, and preserved all security gates.
+
+### Added
+
+- `core/perf.py` — thread-safe, monotonic command-latency instrumentation; emits sanitized `COMMAND_LATENCY action=... total=... classify=... guard=... execute=... tts=...` lines per command (Phase 16)
+- `core/action_guard.py` — centralized consequential-action policy: confirmation-required vs allow classification grid, TTL-bound single-use confirmation registry, machine-path hard-rejection (UNC/device/drive-relative/traversal/ADS), realpath second opinion
+- `tests/test_action_guard.py`, `tests/test_dashboard_network.py`, `tests/test_dev_agent_install_policy.py`, `tests/test_git_tracking_policy.py`, `tests/test_vendor_local_only_policy.py`, `tests/test_open_app_latency.py` — regression coverage for the above plus launch-latency guard (asserting no blocking sleep re-appears in the launch path)
+- Session summary persistence is exactly-once across voice/dashboard/window-close shutdown paths (`_summary_lock`)
+
+### Changed
+
+- `actions/open_app.py` — **removed dead post-launch blocking sleeps** (1.5 s which-branch, 1.0 s URI branch, 2.5 s post-Enter in the Start-menu fallback). "Open <app>" command latency: ~1.53 s execute stage → ~0.02-0.03 s (≈98 % measured reduction, controlled benchmark). Launch semantics unchanged.
+- `main.py` — local TTS player cached and reused across utterances (re-created only when TTS settings change), avoiding per-utterance engine re-initialization; `_execute_tool` now times guard/execute stages
+- `core/pipeline.py`, `core/skills/registry.py` — classify/dispatch/execute/llm latency stages recorded (no-op without an open trace)
+- `dashboard/server.py` — remote control bound to LAN interfaces only when explicitly configured; otherwise localhost-only, fail closed
+- `ui.py` — graceful window close runs the full `JarvisLive` teardown (barge-in/wake stop, pipeline stop, LAN release, summary persistence) via a bounded GUI-thread join
+- `actions/dev_agent.py` — package installation now gated behind explicit confirmation policy
+- `requirements.txt` — manifest rewritten in parseable plain text (deduped OpenCV pins)
+- `.gitignore` — TLS private key and personal memory stores excluded from VCS
+- Removal of stale artifacts/archives: `Mark-L-main.zip`, `*.bak`, `pid.txt`, generated PNGs; banner/prompt vendor assets served locally only (no remote CDN dependencies)
+
+### Security
+
+- ActionGuard confirmation requirements strengthened/unchanged; LLM text can never authorize consequential actions
+- Confirmation race fixed: exact-(tool, args) digest, TTL, single-use, cancel-on-fail
+- Dashboard runs localhost-only by default; LAN mode requires explicit opt-in and releases access on teardown
+- Sensitive files (`config/certs/jarvis.key`, `data/long_term_memory.db`, `memory/long_term.json`) untracked from the index while local copies remain intact
+
+### Validation
+
+- Full test suite: 540 passed (incl. 121 security/lifecycle-focused, 17 shutdown/reconnect teardown tests, 3 launch-latency regression tests)
+- No security regression; TLS, LAN, ActionGuard behavior unchanged; reconnect backoff / WM_CLOSE teardown behavior preserved (Phase 13/14)
+
+### Known remaining items (open, not claimed fixed)
+
+- TLS private-key rotation (R1a) still pending — key remains on disk and is considered compromised; history purge out of scope
+- Live Gemini connectivity (voice channel) still unreachable in the current network environment (root network/VPN issue pending; reconnect/backoff behavior proven via controlled runs)
+- Local `_speak_local` TTS cannot currently reach an ElevenLabs API key (engine available in settings; local player wiring lacks the key) — separate fix planned
+- `open_app.py` shell-string surface with LLM-supplied text (Phase 15 S-3) still under review
+- Info about stale empty `~` directory at the repo root (cosmetic, untracked)
+
+---
+
 ## v52.0.0
 
 **Date:** 2026-07-30  
