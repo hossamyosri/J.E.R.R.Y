@@ -120,6 +120,16 @@ SEND_SAMPLE_RATE    = 16000
 RECEIVE_SAMPLE_RATE = 24000
 CHUNK_SIZE          = 1024
 
+# ── Phase 19 — mic send saturation ───────────────────────────────────────
+# MAX pending mic chunks with a scheduled loop callback.  Extra chunks are
+# dropped in the audio callback instead of being handed to call_soon_threadsafe,
+# so an event-loop stall cannot pile up thousands of pending handlers (which
+# showed up as a QueueFull traceback flood once the loop resumed).
+MIC_SEND_MAX_PENDING = 50     # ~3.2 s of audio at 64 ms chunks
+# Seconds between saturation warnings, so drops rate-limit the log instead of
+# flooding it; the counter in the message is cumulative since the last one.
+MIC_DROP_LOG_INTERVAL = 5.0
+
 # Max time (s) to wait for the TaskGroup-cancel shutdown path before force-exiting.
 SHUTDOWN_HARD_TIMEOUT = 5.0
 
@@ -902,7 +912,26 @@ class JarvisLive:
         self._local_stt_engine = None
         self._local_stt_active = False
         self._local_listen_lock = threading.Lock()
+        # ── Wake-word init/build state (Phase 19) ───────────────────────────
+        # The listener is constructed on a daemon build thread (never on the
+        # Qt UI thread or the asyncio loop) because the openwakeword/onnx
+        # import + model load can block for tens of seconds when the ONNX
+        # model is missing.  A generation counter discards builds superseded
+        # by a newer restart; a settings signature prevents full rebuilds for
+        # unrelated configuration changes.
+        self._wake_lock = threading.Lock()
         self._wake_listener = None
+        self._wake_generation = 0
+        self._wake_build_thread: threading.Thread | None = None
+        self._wake_signature: tuple | None = None
+        # ── Mic send saturation tracking (Phase 19) ─────────────────────────
+        # Bounded number of chunks with a pending loop callback; released by
+        # the loop-side drain handler.  Only ever mutated from the audio
+        # callback thread (acquire) and the loop (release) — both thread-safe
+        # primitives; no asyncio queue is touched off the loop.
+        self._mic_pending = threading.Semaphore(MIC_SEND_MAX_PENDING)
+        self._mic_dropped = 0
+        self._mic_drop_log_ts = 0.0
         self._barge_in_subscribed = False   # pipeline bus subscribed only once
         self._start_wake_word_listener()
         self.ui.set_push_to_talk_key(
@@ -1434,7 +1463,11 @@ class JarvisLive:
         except Exception as e:
             logger.warning("Assistant-name reload failed: %s", e)
         try:
-            self._restart_wake_listener()
+            # Only rebuild the wake listener when wake-word settings actually
+            # changed (Phase 19).  HUD theme/accent saves used to re-run the
+            # (previously blocking) listener init for every config event.
+            if self._wake_settings_signature() != self._wake_signature:
+                self._restart_wake_listener()
         except Exception as e:
             logger.warning("Wake listener reload failed: %s", e)
         try:
@@ -1462,13 +1495,26 @@ class JarvisLive:
         except Exception as e:
             logger.warning("Virtual mouse feature reload failed: %s", e)
 
+    def _wake_settings_signature(self) -> tuple:
+        """Snapshot of the settings that define the wake-word listener.
+
+        Comparing this against ``_wake_signature`` lets the config-reload
+        handler skip the rebuild for unrelated changes (theme, TTS, LLM, ...).
+        """
+        cfg = self.config
+        return (
+            bool(cfg.is_wake_word_enabled()),
+            tuple(cfg.get_wake_words()),
+            float(cfg.get_wake_sensitivity()),
+        )
+
     def _restart_wake_listener(self):
-        if self._wake_listener is not None:
-            try:
-                self._wake_listener.stop()
-            except Exception:
-                pass
-            self._wake_listener = None
+        """Rebuild the wake listener from the live config — off-thread.
+
+        ``_start_wake_word_listener`` stops any current listener, records the
+        new settings signature and spawns the (non-blocking) build, so this is
+        all it has to do.
+        """
         self._start_wake_word_listener()
 
     def _restart_barge_in(self):
@@ -1499,30 +1545,91 @@ class JarvisLive:
     # ── Local wake word + push-to-talk ──────────────────────────────────────
 
     def _start_wake_word_listener(self):
-        """Start the always-on wake word thread (config-gated)."""
-        if not self.config.is_wake_word_enabled():
+        """Start the always-on wake word thread (config-gated).
+
+        The listener is built on a daemon ``wake-word-init`` thread instead of
+        the calling thread (Phase 19): constructing ``WakeWordListener``
+        imports openwakeword/onnxruntime and runs the ONNX model load, which
+        blocks for tens of seconds when the model is unavailable.  That must
+        never stall the Qt UI thread (boot path) or the asyncio event loop
+        (config-reload path).  A generation counter discards builds that were
+        superseded by a newer restart while they were still running.
+        """
+        settings = self._wake_settings_signature()
+        enabled = self.config.is_wake_word_enabled()
+        with self._wake_lock:
+            self._wake_signature = settings
+            old = self._wake_listener
+            self._wake_listener = None
+            # Bump on every (re)start, disable included: an in-flight build
+            # must see a stale generation and discard itself even when the
+            # new state is "disabled" (no replacement build is spawned).
+            self._wake_generation += 1
+            generation = self._wake_generation
+        if old is not None:
+            try:
+                old.stop()
+            except Exception:
+                logger.exception("Wake-word listener stop failed")
+        if not enabled:
             return
+        wake_words = self.config.get_wake_words()
+        sensitivity = self.config.get_wake_sensitivity()
+        ptt_key = self.config.get_push_to_talk_key()
+        with self._wake_lock:
+            self._wake_build_thread = threading.Thread(
+                target=self._wake_build_worker,
+                args=(generation, wake_words, sensitivity, ptt_key),
+                name="wake-word-init",
+                daemon=True,
+            )
+            self._wake_build_thread.start()
+
+    def _wake_build_worker(self, generation: int, wake_words, sensitivity: float,
+                           ptt_key: str):
+        """Build + start the wake-word listener off the caller's thread.
+
+        Runs on the ``wake-word-init`` daemon thread.  This is where the heavy
+        work lives (openwakeword import, ONNX model load, engine
+        construction).  The generation guard drops the result when a newer
+        build superseded this one; ``_exit_event`` drops it when the app is
+        shutting down.
+        """
         try:
-            from core.voice.wake_word import WakeWordListener
+            from core.voice.wake_word import WakeWordListener  # noqa: PLC0415
         except Exception as e:
             self.ui.write_log(f"SYS: Wake word unavailable: {e}")
             return
-        listener = WakeWordListener(
-            callback=self._on_wake_word_detected,
-            wake_word=self.config.get_wake_words(),
-            sensitivity=self.config.get_wake_sensitivity(),
-        )
+        try:
+            listener = WakeWordListener(
+                callback=self._on_wake_word_detected,
+                wake_word=wake_words,
+                sensitivity=sensitivity,
+            )
+        except Exception as e:
+            logger.exception("Wake-word listener build failed")
+            self.ui.write_log(f"SYS: Wake word unavailable: {e}")
+            return
         if not listener.available:
             self.ui.write_log(
                 f"SYS: Wake word disabled — {listener.unavailable_reason}"
             )
             return
-        self._wake_listener = listener
+        with self._wake_lock:
+            if (
+                generation != self._wake_generation
+                or self._exit_event.is_set()
+            ):
+                return   # superseded by a newer build / shutdown — discard
+            self._wake_listener = listener
         listener.start()
-        self.ui.write_log(
-            f"SYS: Wake word active — say '{listener.wake_word}'. "
-            f"Push-to-talk: {self.config.get_push_to_talk_key()}."
-        )
+        try:
+            self.ui.write_log(
+                f"SYS: Wake word active — say '{listener.wake_word}'. "
+                f"Push-to-talk: {ptt_key}."
+            )
+        except Exception:
+            logger.exception("Wake-word start log failed")
 
     def _on_wake_word_detected(self):
         """Called from the wake-word thread.  Listener keeps running even when
@@ -2016,9 +2123,66 @@ class JarvisLive:
             msg = await self.out_queue.get()
             await self.session.send_realtime_input(media=msg)
 
+    # ── Mic send saturation handling (Phase 19) ─────────────────────────────
+
+    def _schedule_mic_chunk(self, msg: dict) -> bool:
+        """Schedule one mic chunk for the realtime send path — audio thread.
+
+        Keeps a bounded number of chunks with a pending loop callback
+        (``MIC_SEND_MAX_PENDING``) so an event-loop stall cannot pile up
+        thousands of scheduled handlers.  When the budget is exhausted the
+        fresh chunk is dropped (nothing scheduled) — once the loop resumes the
+        queued chunks drain normally, so the newest audio from that point on
+        is what the model sees.  No asyncio object is touched here; the loop
+        is only asked to run ``_drain_mic_chunk`` on itself.
+
+        Returns ``True`` when the chunk was scheduled, ``False`` when dropped.
+        """
+        loop = self._loop
+        if loop is None or not loop.is_running():
+            return False
+        if not self._mic_pending.acquire(blocking=False):
+            return False
+        try:
+            loop.call_soon_threadsafe(self._drain_mic_chunk, msg)
+        except Exception:
+            self._mic_pending.release()
+            return False
+        return True
+
+    def _drain_mic_chunk(self, msg: dict) -> None:
+        """Runs on the asyncio loop: hand one mic chunk to the send queue.
+
+        Drops the chunk instead of raising when ``out_queue`` is saturated
+        (the old ``call_soon_threadsafe(self.out_queue.put_nowait, ...)`` blew
+        up inside every scheduled callback and flooded the log with asyncio
+        QueueFull tracebacks — Phase 19 finding).  The pending-callback budget
+        is released in every case so the audio thread never starves.
+        """
+        try:
+            q = self.out_queue
+            if q is not None:
+                try:
+                    q.put_nowait(msg)
+                except asyncio.QueueFull:
+                    self._log_mic_drop()
+        finally:
+            self._mic_pending.release()
+
+    def _log_mic_drop(self) -> None:
+        """Rate-limited saturation warning (runs on the asyncio loop)."""
+        self._mic_dropped += 1
+        now = time.monotonic()
+        if now - self._mic_drop_log_ts >= MIC_DROP_LOG_INTERVAL:
+            self._mic_drop_log_ts = now
+            logger.warning(
+                "Mic send queue saturated — dropped %d chunk(s).",
+                self._mic_dropped,
+            )
+            self._mic_dropped = 0
+
     async def _listen_audio(self):
         logger.info("Mic started")
-        loop = asyncio.get_event_loop()
 
         def callback(indata, frames, time_info, status):
             with self._speaking_lock:
@@ -2033,10 +2197,7 @@ class JarvisLive:
             ):
                 data = indata.tobytes()
                 self.ui.push_amplitude(_rms_int16(data))
-                loop.call_soon_threadsafe(
-                    self.out_queue.put_nowait,
-                    {"data": data, "mime_type": "audio/pcm"}
-                )
+                self._schedule_mic_chunk({"data": data, "mime_type": "audio/pcm"})
 
         try:
             with sd.InputStream(
