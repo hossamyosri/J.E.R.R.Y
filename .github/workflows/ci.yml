@@ -180,10 +180,12 @@ jobs:
           python -m pip install -r requirements-ci.txt
 
       - name: Run test suite
-        # Verbose: -q flushes progress in 72-test chunks, which is why the
-        # stalled runs' logs only reached "[ 10%]". Per-test lines name the
-        # last completed test, bounding the hang to +-1 test.
-        run: python -m pytest -v
+        # Diagnostic run (scoped): determine whether the hang reproduces in
+        # tests/test_close_teardown_and_reconnect_policy.py in isolation.
+        # -u/-vv/--capture=no force live, unbuffered output; step cap releases
+        # the log fast even on a hang.
+        run: python -u -m pytest -vv --capture=no tests/test_close_teardown_and_reconnect_policy.py
+        timeout-minutes: 6
 
       - name: Run type check
         run: pyright
