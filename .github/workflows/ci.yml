@@ -43,6 +43,10 @@ jobs:
   test-and-typecheck:
     name: Test (pytest) + Type-check (pyright)
     runs-on: ubuntu-latest
+    # Diagnostic phase: the suite has stalled twice in `Run test suite` on
+    # Linux (runs 39554705792 / 39568970658). The job-level default is 360
+    # minutes; cap it so a hang fails fast and releases its complete log.
+    timeout-minutes: 25
     env:
       # PyQt6 SettingsOverlay test already sets this; set it globally so any
       # Qt widget that loads in CI uses the headless offscreen platform.
@@ -176,7 +180,10 @@ jobs:
           python -m pip install -r requirements-ci.txt
 
       - name: Run test suite
-        run: python -m pytest -q
+        # Verbose: -q flushes progress in 72-test chunks, which is why the
+        # stalled runs' logs only reached "[ 10%]". Per-test lines name the
+        # last completed test, bounding the hang to +-1 test.
+        run: python -m pytest -v
 
       - name: Run type check
         run: pyright
