@@ -17,7 +17,7 @@ logger = get_logger(__name__)
 try:
     import pyautogui
     _PYAUTOGUI = True
-except ImportError:
+except Exception:  # ImportError OR no display (headless Linux: KeyError 'DISPLAY')
     _PYAUTOGUI = False
 
 try:

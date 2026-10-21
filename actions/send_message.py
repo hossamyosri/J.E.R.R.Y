@@ -13,7 +13,7 @@ try:
     pyautogui.FAILSAFE = True
     pyautogui.PAUSE    = 0.06
     _PYAUTOGUI = True
-except ImportError:
+except Exception:  # ImportError OR no display (headless Linux: KeyError 'DISPLAY')
     _PYAUTOGUI = False
 
 try:

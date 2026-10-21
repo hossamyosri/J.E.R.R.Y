@@ -12,7 +12,7 @@ from datetime import datetime
 try:
     import pyautogui
     _PYAUTOGUI = True
-except ImportError:
+except Exception:  # ImportError OR no display (headless Linux: KeyError 'DISPLAY')
     _PYAUTOGUI = False
 
 from core.log_setup import get_logger
