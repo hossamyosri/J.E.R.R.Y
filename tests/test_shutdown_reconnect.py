@@ -134,6 +134,13 @@ def _build_jarvis(monkeypatch):
     monkeypatch.setattr(main_mod, "init_router", lambda: object())
     monkeypatch.setattr(main_mod, "get_brief_enabled", lambda: False)
     monkeypatch.setattr(main_mod.genai, "Client", _FakeLiveClient)
+    # The real run() evaluates api_key=_get_api_key() while building the
+    # connect config, before the fake client ever connects. On a fresh CI
+    # checkout config/api_keys.json does not exist (gitignored local secret),
+    # so that raise would make identical handling loop restarts forever in
+    # tests that rely on the fake client's abort-after-N instead of an
+    # external close. Supply a deterministic dummy key (test-only value).
+    monkeypatch.setattr(main_mod, "_get_api_key", lambda: "test-dummy-key")
     monkeypatch.setattr(main_mod.sd, "InputStream", _NoopStream)
     monkeypatch.setattr(main_mod.sd, "RawOutputStream", _NoopStream)
 
